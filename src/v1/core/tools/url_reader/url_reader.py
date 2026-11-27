@@ -213,8 +213,6 @@ async def read_url_tool(url: str) -> str:
         url: The absolute http/https URL to read.
     """
 
-    if not settings.url_reader_enabled:
-        return "Reading URLs is not available."
     url = (url or "").strip()
     if not url:
         return "No URL was provided to read."

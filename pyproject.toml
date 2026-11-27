@@ -1,6 +1,6 @@
 [project]
 name = "deepagent-copilotkit-agui-backend"
-version = "3.8.0"
+version = "3.9.0"
 description = "FastAPI + LangGraph DeepAgent + CopilotKit AG-UI + Postgres checkpointer demo"
 requires-python = ">=3.11"
 dependencies = [
@@ -98,17 +98,8 @@ dependencies = [
   # (not uv.lock), so a floating transitive would drift the build.
   "markdownify==1.2.3",
   "beautifulsoup4==4.15.0",
-  # The STTM workbooks (.xlsx) the sttm-agent builds. Pure Python; et-xmlfile is
-  # its only dependency, pinned for the same reason as beautifulsoup4 above.
-  "openpyxl==3.1.5",
-  "et-xmlfile==2.0.0",
-  # The text and ruled tables of a PDF an analyst attaches to an STTM message.
-  # pdfminer.six (which pdfplumber pins exactly), pypdfium2 and pillow are its
-  # dependencies, pinned for the same reason as beautifulsoup4 above.
-  "pdfplumber==0.11.10",
-  "pdfminer.six==20260107",
-  "pypdfium2==5.15.2",
-  "pillow==13.0.0",
+  "databricks-sdk==0.156.0",
+  "sqlglot==30.24.0",
 ]
 
 [build-system]

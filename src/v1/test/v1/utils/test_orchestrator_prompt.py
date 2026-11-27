@@ -16,6 +16,7 @@ import re
 
 from test_access_control import (
     _caller,
+    _group,
     _model_request,
     _offered,
     _policy,
@@ -31,7 +32,6 @@ from v1.core.subagents import (
     ADLS_SUBAGENT,
     ALL_SUBAGENTS,
     SERVICENOW_SUBAGENT,
-    STTM_SUBAGENT,
 )
 from v1.core.tools.ai_search.ai_search import ai_search_tool
 from v1.core.tools.url_reader.url_reader import read_url_tool
@@ -44,7 +44,6 @@ _CONTRACTS = {
     SERVICENOW_SUBAGENT["name"]: "Already shown:",
     ADF_SUBAGENT["name"]: "INCIDENT → PIPELINE HANDOFF",
     ADLS_SUBAGENT["name"]: "comes FROM THE USER",
-    STTM_SUBAGENT["name"]: "Send it every analyst message that continues an STTM session",
 }
 
 
@@ -53,7 +52,7 @@ def _normalized(text: str) -> str:
 
 
 def _capability_names() -> set[str]:
-    """Every subagent and capability tool name a caller can be blocked from."""
+    """Every subagent and capability tool a caller's grant can leave out."""
 
     tools = {ai_search_tool.name, read_url_tool.name}
     tools |= {tool.name for spec in ALL_SUBAGENTS for tool in spec.get("tools", [])}
@@ -77,10 +76,10 @@ def test_the_base_prompt_is_at_most_three_paragraphs() -> None:
 
 
 def test_the_base_prompt_names_no_capability() -> None:
-    """A capability named here would be named to every caller, blocked or not.
+    """A capability named here would be named to every caller, granted it or not.
 
     ``read_file`` (skill and history reads) and the ``task`` tool are the agent's
-    own machinery, not capabilities a policy hides one by one.
+    own machinery, not capabilities a grant gives one by one.
     """
 
     for name in sorted(_capability_names()):
@@ -103,7 +102,7 @@ def test_the_base_prompt_names_no_capability() -> None:
 
 
 def test_the_system_prompt_is_the_base_prompt() -> None:
-    """Nothing is appended per deployment or per caller: what is wired or blocked
+    """Nothing is appended per deployment or per caller: what is wired or granted
     shows only in the tools and subagents the model is offered."""
 
     assert SYSTEM_PROMPT == BASE_SYSTEM_PROMPT
@@ -112,14 +111,16 @@ def test_the_system_prompt_is_the_base_prompt() -> None:
 def test_the_base_prompt_keeps_the_global_rules() -> None:
     """Rules that hold whatever the caller may use stay in the base prompt.
 
-    The shipped access-control files block every file tool but read_file, and
-    no file blocks write_todos: the rule keeps the orchestrator off them in a
-    deployment whose file does not block them.
+    The file tools write only to the shared context in /context/, and the agent
+    has no todo or shell tool: the rule keeps the orchestrator's file use to the
+    skills, the history offloads and the shared context, and keeps it off todo and shell
+    tools should a deepagents upgrade add one.
     """
 
     base = _normalized(BASE_SYSTEM_PROMPT)
     for rule in (
-        "use no other file, todo or shell tool",
+        "the shared context in /context/, the one place you may write",
+        "use no todo or shell tool",
         # Offering another of the assistant's own sources is allowed; pointing
         # the user elsewhere is not.
         "do not point the user anywhere outside this assistant",
@@ -146,22 +147,23 @@ def test_each_description_is_one_line_of_the_task_listing() -> None:
         assert "\n" not in spec["description"], spec["name"]
 
 
-def test_blocking_a_subagent_takes_its_rules_out_of_the_task_tool() -> None:
-    """Blocked, a subagent's entry leaves the ``task`` listing and the rules in it
-    go too: the listing is exactly what deepagents writes for the ones left."""
+def test_a_subagent_not_granted_takes_its_rules_out_of_the_task_tool() -> None:
+    """Not granted, a subagent's entry leaves the ``task`` listing and the rules in
+    it go too: the listing is exactly what deepagents writes for the ones left."""
 
     listing = _task_description(_model_request(_ROSTER))
     for phrase in _CONTRACTS.values():
         assert listing.count(phrase) == 1, phrase
 
-    for blocked in _CONTRACTS:
-        policy = _policy({_GROUP: {"blocked_subagents": [blocked]}})
+    for missing in _CONTRACTS:
+        left = [spec for spec in _ROSTER if spec["name"] != missing]
+        grant = {spec["name"]: [] for spec in left}
+        policy = _policy({_GROUP: _group("GROUP", 100, subagents=grant)})
         with _caller(policy, _GROUP):
             offered = _task_description(_offered(_model_request(_ROSTER), _ROSTER))
-        left = [spec for spec in _ROSTER if spec["name"] != blocked]
-        assert offered == _task_tool(left).description, blocked
+        assert offered == _task_tool(left).description, missing
         for name, phrase in _CONTRACTS.items():
-            assert (phrase in offered) == (name != blocked), (blocked, name)
+            assert (phrase in offered) == (name != missing), (missing, name)
 
 
 def test_the_descriptions_keep_the_rules_they_took_over() -> None:
@@ -185,12 +187,10 @@ def test_the_descriptions_keep_the_rules_they_took_over() -> None:
     assert "about a pipeline failure and wants the pipeline diagnosed" in adf
     assert "never pruned or demoted as merely related" in adf
 
-    assert "an STTM session answer keeps its tables" in _formatting_skill()
-
 
 def test_the_direct_tools_carry_their_own_rules() -> None:
     """The orchestrator's direct tools say when and how to use them in their own
-    descriptions, so a caller blocked from one loses those rules with it."""
+    descriptions, so a caller not granted one loses those rules with it."""
 
     search = _normalized(ai_search_tool.description)
     assert 'the source the user means by "the knowledge base"' in search

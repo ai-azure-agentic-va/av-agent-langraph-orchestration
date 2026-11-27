@@ -4,11 +4,10 @@ import asyncio
 import functools
 import logging
 import threading
-from typing import Annotated, Any, NotRequired, get_args
+from typing import Annotated, Any, NotRequired
 
 from deepagents import (
     DeepAgentState,
-    FsToolName,
     GeneralPurposeSubagentProfile,
     HarnessProfile,
     create_deep_agent,
@@ -17,7 +16,6 @@ from deepagents import (
 from deepagents.backends.composite import CompositeBackend
 from deepagents.backends.state import StateBackend
 from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
-from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.context_editing import (
     ClearToolUsesEdit,
     ContextEditingMiddleware,
@@ -25,37 +23,44 @@ from langchain.agents.middleware.context_editing import (
 from langchain_openai import AzureChatOpenAI
 from langgraph.errors import GraphBubbleUp
 
+from v1.core.access_catalog import ORCHESTRATOR_TOOLS, access_catalog
 from v1.core.config import get_settings
 from v1.core.middlewares.access_control import (
-    TASK_TOOL_NAME,
+    ORCHESTRATOR,
     AccessControlMiddleware,
-    check_blocked_names,
+    AccessPolicy,
+    check_policy_names,
     get_access_policy,
 )
+from v1.core.middlewares.answer_summary import AnswerSummaryMiddleware
+from v1.core.middlewares.turn_overview import TurnOverviewMiddleware
 from v1.core.middlewares.azure_links import AzureLinksMiddleware
 from v1.core.middlewares.citations import CitationsMiddleware
 from v1.core.middlewares.model_error_guard import ModelErrorGuardMiddleware
 from v1.core.middlewares.safety import SafetyGateMiddleware
+from v1.core.middlewares.handover_scope import HandoverScopeMiddleware
+from v1.core.middlewares.sequential_tools import SequentialToolCallsMiddleware
+from v1.core.middlewares.shared_context import (
+    CONTEXT_MOUNT,
+    CONTEXT_PERMISSIONS,
+    SharedContextMiddleware,
+    build_context_backend,
+)
 from v1.core.middlewares.sliding_window import SlidingWindowFloorMiddleware
 from v1.core.middlewares.user_context import UserContextMiddleware
 from v1.core.prompts import SYSTEM_PROMPT
 from v1.core.skills import SKILLS_MOUNT, SKILLS_SOURCES, build_skills_backend
 from v1.core.subagents import (
     ALL_SUBAGENTS,
-    ENABLED_SUBAGENTS,
-    STTM_SUBAGENT,
+    CONFIGURED_SUBAGENTS,
+    RESOURCE_SETTINGS,
     close_adf_resources,
     close_adls_resources,
+    close_databricks_resources,
     close_servicenow_resources,
 )
-from v1.core.subagents.sttm.runnable import build_sttm_graph, install
-from v1.core.tools import (
-    ai_search_tool,
-    close_search_clients,
-)
+from v1.core.tools import close_search_clients
 from v1.core.tools.ai_search.ai_search import source_key
-from v1.core.tools.sttm.state import merge_by_revision, merge_sessions
-from v1.core.tools.url_reader import read_url_tool
 from v1.utils.azure_credentials import get_async_token_provider, get_token_provider
 from v1.utils.checkpointer import close_checkpointer, get_checkpointer
 
@@ -94,7 +99,7 @@ def merge_sources(existing: list[dict] | None, new: list[dict] | None) -> list[d
 
 
 class ChatAgentState(DeepAgentState):
-    """``DeepAgentState`` plus the ``all_sources`` and STTM (``sttm_*``) channels.
+    """``DeepAgentState`` plus the ``all_sources`` channel.
 
     ``messages`` is deliberately NOT overridden here — it is inherited from
     ``DeepAgentState``, which annotates it with langgraph's ``DeltaChannel``
@@ -127,16 +132,19 @@ class ChatAgentState(DeepAgentState):
     # search. Merged by `merge_sources`.
     all_sources: NotRequired[Annotated[list[dict], merge_sources]]
 
-    # The conversation's STTM sessions (v1.core.tools.sttm), which only the
-    # sttm-agent's tools change. The orchestrator keeps them between turns, and
-    # deepagents builds every subagent on this schema, so each task hands them to
-    # the sttm-agent and takes back what its tools changed. Merged by
-    # `merge_sessions`: per session, the higher revision wins.
-    sttm_sessions: NotRequired[Annotated[dict[str, dict], merge_sessions]]
-    # The layout steps of each STTM session's workbooks, kept and merged the same
-    # way. Apart from the session, so a layout change works on an approved session
-    # and leaves its revision and reviews alone.
-    sttm_layouts: NotRequired[Annotated[dict[str, dict], merge_by_revision]]
+
+def _auth_kwargs() -> dict[str, Any]:
+    """How a chat model signs in: the managed identity, or else the API key."""
+
+    if settings.use_managed_identity:
+        # Provide both: the sync client uses the sync provider, the async client
+        # (used by the LangGraph runtime) uses the thread-offloaded async one so the
+        # blocking token acquisition never runs on the event loop.
+        return {
+            "azure_ad_token_provider": get_token_provider(settings.azure_openai_scope),
+            "azure_ad_async_token_provider": get_async_token_provider(settings.azure_openai_scope),
+        }
+    return {"api_key": settings.api_key}
 
 
 def build_azure_chat_model() -> AzureChatOpenAI:
@@ -189,16 +197,7 @@ def build_azure_chat_model() -> AzureChatOpenAI:
                 settings.ai_llm_default_temperature,
                 reasoning,
             )
-    if settings.use_managed_identity:
-        # Provide both: the sync client uses the sync provider, the async client
-        # (used by the LangGraph runtime) uses the thread-offloaded async one so the
-        # blocking token acquisition never runs on the event loop.
-        kwargs["azure_ad_token_provider"] = get_token_provider(settings.azure_openai_scope)
-        kwargs["azure_ad_async_token_provider"] = get_async_token_provider(settings.azure_openai_scope)
-    else:
-        kwargs["api_key"] = settings.api_key
-
-    return AzureChatOpenAI(**kwargs)
+    return AzureChatOpenAI(**kwargs, **_auth_kwargs())
 
 
 _chat_model: AzureChatOpenAI | None = None
@@ -223,8 +222,61 @@ def get_azure_chat_model() -> AzureChatOpenAI:
     return _chat_model
 
 
+_answer_summary_model: AzureChatOpenAI | None = None
+
+
+def get_answer_summary_model() -> AzureChatOpenAI:
+    """Return the model that writes the answer summary (AnswerSummaryMiddleware),
+    building it once.
+
+    A client of its own: ``model_copy`` cannot switch deployments, which are fixed
+    in the client's base URL. No temperature is ever sent: a reasoning gpt-5.x
+    deployment 400s on any but the default.
+    """
+
+    global _answer_summary_model
+    if _answer_summary_model is None:
+        with _chat_model_lock:
+            if _answer_summary_model is None:
+                # Blank omits the param.
+                reasoning = (settings.answer_summary_reasoning_effort or "").strip() or None
+                _answer_summary_model = AzureChatOpenAI(
+                    azure_endpoint=settings.endpoint,
+                    azure_deployment=settings.answer_summary_deployment,
+                    api_version=settings.api_version,
+                    max_tokens=2000,
+                    reasoning_effort=reasoning,
+                    **_auth_kwargs(),
+                )
+    return _answer_summary_model
+
+
+_turn_overview_model: AzureChatOpenAI | None = None
+
+
+def get_turn_overview_model() -> AzureChatOpenAI:
+    """Return the model that draws a turn's overview (TurnOverviewMiddleware),
+    building it once. A client of its own, like the summary's; no temperature."""
+
+    global _turn_overview_model
+    if _turn_overview_model is None:
+        with _chat_model_lock:
+            if _turn_overview_model is None:
+                reasoning = (settings.turn_overview_reasoning_effort or "").strip() or None
+                _turn_overview_model = AzureChatOpenAI(
+                    azure_endpoint=settings.endpoint,
+                    azure_deployment=settings.turn_overview_deployment,
+                    api_version=settings.api_version,
+                    max_tokens=4000,
+                    reasoning_effort=reasoning,
+                    **_auth_kwargs(),
+                )
+    return _turn_overview_model
+
+
 def build_backend() -> CompositeBackend:
-    """Agent backend: in-memory by default, with the skills library on disk.
+    """Agent backend: in-memory by default, the skills library on disk, and the
+    conversation's shared context in the store.
 
     The default ``StateBackend`` keeps the agent's file operations ephemeral
     and per-session (the right choice for an API-served graph). The skills
@@ -234,10 +286,17 @@ def build_backend() -> CompositeBackend:
     per-session data — it reads and writes the checkpointed ``files`` channel
     (keyed by ``thread_id``) via ``get_config()`` — so a single instance is safe
     to share; session isolation comes from the checkpointer, not the backend.
+    :data:`CONTEXT_MOUNT` is the context the orchestrator and its subagents
+    share, in the run's store under the thread id (see
+    ``v1.core.middlewares.shared_context``); it holds no per-session data either. The
+    agent may write only there (:data:`CONTEXT_PERMISSIONS`).
     """
     return CompositeBackend(
         default=StateBackend(),
-        routes={SKILLS_MOUNT: build_skills_backend()},
+        routes={
+            SKILLS_MOUNT: build_skills_backend(),
+            CONTEXT_MOUNT: build_context_backend(),
+        },
     )
 
 
@@ -300,32 +359,65 @@ def _resolve_max_input_tokens(model: AzureChatOpenAI) -> int:
     return _DEFAULT_MAX_INPUT_TOKENS
 
 
-def _capability_names() -> tuple[set[str], set[str]]:
-    """Every tool and subagent name the backend has, configured here or not."""
+def _registered_subagents(policy: AccessPolicy) -> list[dict[str, Any]]:
+    """The subagents to register: configured here and on in the access-control file.
 
-    tools = {*get_args(FsToolName), TASK_TOOL_NAME, ai_search_tool.name, read_url_tool.name}
+    Each is a copy of its spec less the tools the file blocks for everyone, with
+    its own ``AccessControlMiddleware`` last in its middleware but for the
+    ``SharedContextMiddleware`` and ``HandoverScopeMiddleware``, which change no
+    tool, so the caller's grant holds inside the subagent as well.
+    """
+
+    configured = {spec["name"] for spec in CONFIGURED_SUBAGENTS}
     for spec in ALL_SUBAGENTS:
-        tools.update(tool.name for tool in spec.get("tools", ()))
-    return tools, {spec["name"] for spec in ALL_SUBAGENTS}
+        name = spec["name"]
+        if name in policy.subagents_on and name not in configured:
+            logger.warning(
+                "Subagent %r is on in the access-control file but NOT registered: set %s "
+                "to enable it. Its questions will fall through to the orchestrator's tools.",
+                name,
+                RESOURCE_SETTINGS.get(name, "its resource"),
+            )
+    blocked = set(policy.global_policy.blocked_tools)
+    registered = [
+        {
+            **spec,
+            "tools": [tool for tool in spec.get("tools", ()) if tool.name not in blocked],
+            "middleware": [
+                *spec.get("middleware", ()),
+                AccessControlMiddleware(spec["name"]),
+                SharedContextMiddleware(spec["name"]),
+                HandoverScopeMiddleware(spec["name"]),
+            ],
+        }
+        for spec in CONFIGURED_SUBAGENTS
+        if spec["name"] in policy.subagents_on
+    ]
+    granted = {name for grant in policy.grants().values() for name in grant.subagents}
+    for spec in registered:
+        if spec["name"] not in granted:
+            logger.warning(
+                "Subagent %r is registered but the access-control file grants it to no one.",
+                spec["name"],
+            )
+    logger.info("Subagents registered: %s", [spec["name"] for spec in registered])
+    return registered
 
 
-def _build_agent_sync(checkpointer: Any) -> Any:
+def _build_agent_sync(checkpointer: Any, store: Any = None) -> Any:
+    """Build the agent. ``store`` is for a run outside the LangGraph platform (a
+    test): the platform gives each run its own, which the shared context lives in."""
+
     # A missing or invalid access-control file fails the build, and so startup:
-    # running without it would lift every restriction it holds. So does a blocked
-    # name the backend does not have, which would block nothing.
-    known_tools, known_subagents = _capability_names()
-    check_blocked_names(get_access_policy(), tools=known_tools, subagents=known_subagents)
+    # running without it would lift every restriction it holds. So does a name the
+    # backend does not have: a misspelt grant gives nothing, a misspelt block blocks
+    # nothing.
+    policy = get_access_policy()
+    check_policy_names(policy, {agent: entry.tools for agent, entry in access_catalog().items()})
     model = get_azure_chat_model()
     _ensure_harness_profiles_registered()
     _ensure_summary_failures_degrade()
-
-    for name, setting_name in settings.unconfigured_capabilities:
-        logger.warning(
-            "Subagent %r NOT registered (set %s to enable it); its questions "
-            "will fall through to ai_search_tool.",
-            name,
-            setting_name,
-        )
+    subagents = _registered_subagents(policy)
 
     # Long-conversation layered defense (see docs/research long-context strategy):
     # ContextEditingMiddleware performs SELECTIVE RETENTION — above
@@ -346,37 +438,45 @@ def _build_agent_sync(checkpointer: Any) -> Any:
         settings.context_edit_keep_tool_results,
     )
 
-    # Direct tools the orchestrator can call. read_url (fetch a page as Markdown)
-    # is registered only when enabled — it is an SSRF surface, guarded in the tool.
-    # Everything ServiceNow (incidents AND KB articles) lives on SERVICENOW_SUBAGENT.
-    tools = [ai_search_tool]
-    if settings.url_reader_enabled:
-        tools.append(read_url_tool)
+    # Direct tools the orchestrator can call, less those the access-control file
+    # blocks for everyone (the file grants the rest per caller). read_url fetches a
+    # public page as Markdown: an SSRF surface, guarded in the tool. Everything
+    # ServiceNow (incidents AND KB articles) lives on SERVICENOW_SUBAGENT.
+    blocked = set(policy.global_policy.blocked_tools)
+    tools = [tool for tool in ORCHESTRATOR_TOOLS if tool.name not in blocked]
 
     backend = build_backend()
-    if STTM_SUBAGENT in ENABLED_SUBAGENTS:
-        # The sttm-agent is a compiled subagent: its graph is built here, with
-        # the model, backend and harness profile the declarative ones get.
-        install(build_sttm_graph(model, backend, ChatAgentState))
-
     agent = create_deep_agent(
         model=model,
-        # Custom state schema ONLY to add the `all_sources` and STTM (`sttm_*`)
-        # channels; `messages` is deepagents' DeltaChannel default (see
-        # ChatAgentState).
+        # Custom state schema ONLY to add the `all_sources` channel; `messages`
+        # is deepagents' DeltaChannel default (see ChatAgentState).
         state_schema=ChatAgentState,
         tools=tools,
-        subagents=ENABLED_SUBAGENTS,
+        subagents=subagents,
         # Order matters: first entry = OUTERMOST, last = INNERMOST (closest to the
         # model). deepagents appends these AFTER its SummarizationMiddleware, so both
         # context-management layers below see the post-summarization effective view.
-        # AccessControlMiddleware is not listed: the harness profile adds it to
-        # every stack, inner of all of these (see _ensure_harness_profiles_registered).
         middleware=[
             # Outermost: catch a model-call 400 (Azure content filter / bad request)
             # and return a graceful assistant message through the normal response
             # path, so the UI streams a readable reply instead of a raw 400 error.
             ModelErrorGuardMiddleware(),
+            # A short summary of a long final answer, for the UI to show first, when
+            # ANSWER_SUMMARY_DEPLOYMENT is set. Listed before Citations so Citations'
+            # after_agent runs first: a Stop during the summary loses only the summary.
+            *(
+                [AnswerSummaryMiddleware()]
+                if (settings.answer_summary_deployment or "").strip()
+                else []
+            ),
+            # The overview of a complex turn, drawn in the background for View details,
+            # when TURN_OVERVIEW_DEPLOYMENT is set. After the summary here, so its
+            # after_agent runs first: the overview starts before the summary is written.
+            *(
+                [TurnOverviewMiddleware()]
+                if (settings.turn_overview_deployment or "").strip()
+                else []
+            ),
             # Knowledge-base citations, at three points of a turn: strip [n]
             # markers the model invented from the fully assembled answer (outer of
             # every middleware that rewrites it); give a subagent's `task` result
@@ -403,13 +503,31 @@ def _build_agent_sync(checkpointer: Any) -> Any:
                     )
                 ]
             ),
-            # Sliding-window safety floor: innermost, last-resort hard ceiling.
+            # Sliding-window safety floor: last-resort hard ceiling.
             SlidingWindowFloorMiddleware(max_tokens=floor_tokens),
+            # One tool call per step, as the prompt asks: a request that needs
+            # several capabilities runs as a sequence, each hand-over written after
+            # the previous result and its saved records are in. Orchestrator only.
+            SequentialToolCallsMiddleware(),
+            # What the caller is granted is the last word on the tools the model
+            # is offered and on the tool calls that run. Each subagent has its
+            # own (_registered_subagents).
+            AccessControlMiddleware(ORCHESTRATOR, task_subagents=subagents),
+            # Innermost: how to use the shared context, for an agent the grant above
+            # left write_file. It changes no tool.
+            SharedContextMiddleware(ORCHESTRATOR),
+            # A request with several parts goes on until each has gone to the
+            # capability that owns it; each subagent does only its own part.
+            HandoverScopeMiddleware(ORCHESTRATOR),
         ],
         system_prompt=SYSTEM_PROMPT,
         backend=backend,
+        # The file tools write only to the shared context, in every agent: the
+        # subagents inherit these rules.
+        permissions=CONTEXT_PERMISSIONS,
         skills=SKILLS_SOURCES,
         checkpointer=checkpointer,
+        store=store,
     )
     # Enforce a hard step ceiling. Without a configured recursion_limit the
     # parent loop runs at the LangGraph default (25); wiring agent_max_steps here
@@ -453,23 +571,8 @@ _harness_profiles_lock = threading.Lock()
 _harness_profiles_registered = False
 
 
-def _access_control_middleware() -> list[AgentMiddleware]:
-    """A fresh AccessControlMiddleware for each stack deepagents builds.
-
-    It hides and refuses the caller's blocked tools and blocked subagents alike.
-    The profile's ``extra_middleware`` reaches the orchestrator and every
-    declarative subagent, so the policy holds in each of them (a compiled
-    subagent adds its own). ``task_subagents`` is only the ``task`` tool's
-    roster, ``ENABLED_SUBAGENTS`` read when the agent is built: it is what the
-    middleware needs to cut a blocked subagent's line from that tool's
-    description. Only a stack that offers ``task`` uses it.
-    """
-
-    return [AccessControlMiddleware(task_subagents=ENABLED_SUBAGENTS)]
-
-
 def _ensure_harness_profiles_registered() -> None:
-    """Register the middleware exclusions and additions once, before the build.
+    """Register the middleware exclusions once, before the build.
 
     Registration mutates a process-global registry that ``create_deep_agent``
     consults when resolving the model's profile, so it must run before the
@@ -486,7 +589,6 @@ def _ensure_harness_profiles_registered() -> None:
             return
         profile = HarnessProfile(
             excluded_middleware=_EXCLUDED_MIDDLEWARE,
-            extra_middleware=_access_control_middleware,
             # No general-purpose subagent: every delegation goes to a subagent
             # this backend defines. With none configured, deepagents drops `task`.
             general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
@@ -576,6 +678,8 @@ async def close_agent_resources() -> None:
         "servicenow": close_servicenow_resources(),
         "adf": close_adf_resources(),
         "adls": close_adls_resources(),
+        # Databricks holds nothing open today (clients are per call).
+        "databricks": close_databricks_resources(),
         "checkpointer": close_checkpointer(),
         # Shared async Key Vault client/credential (used by ServiceNow secret
         # resolution and any other aresolve_env_secret callers).

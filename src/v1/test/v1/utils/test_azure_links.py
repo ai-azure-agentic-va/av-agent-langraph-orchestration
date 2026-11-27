@@ -34,7 +34,7 @@ from typing import Any
 from langchain.agents.middleware import ExtendedModelResponse, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
-from test_patch_tool_calls import _stand_in_model, _user
+from test_patch_tool_calls import _caller_config, _stand_in_model, _user
 
 import v1.core.agent as agent_mod
 import v1.core.middlewares.azure_links as links
@@ -657,8 +657,6 @@ def test_the_orchestrator_checks_its_answer_against_the_whole_conversation() -> 
             "get_azure_chat_model",
             "build_backend",
             "_ensure_harness_profiles_registered",
-            "build_sttm_graph",
-            "install",
         )
     }
     try:
@@ -668,8 +666,6 @@ def test_the_orchestrator_checks_its_answer_against_the_whole_conversation() -> 
         agent_mod.get_azure_chat_model = lambda: None
         agent_mod.build_backend = lambda: None
         agent_mod._ensure_harness_profiles_registered = lambda: None
-        agent_mod.build_sttm_graph = lambda *args: None
-        agent_mod.install = lambda graph: None
         agent_mod._build_agent_sync(checkpointer=None)
     finally:
         for name, value in saved.items():
@@ -756,7 +752,7 @@ def test_both_answers_are_checked_in_the_real_agent() -> None:
         ),
         AIMessage(content=f"It failed. [open run](<{_url(CHILD, rg=TICKET_RG)}>)"),
     ]
-    config = {"configurable": {"thread_id": "azure-links", "run_id": str(uuid.uuid4())}}
+    config = _caller_config(thread_id="azure-links", run_id=str(uuid.uuid4()))
 
     async def scenario(graph: Any) -> None:
         await graph.ainvoke(_user(f"Where is {GENERIC}'s failed run?"), config)

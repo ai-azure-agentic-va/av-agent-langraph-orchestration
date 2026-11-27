@@ -5,8 +5,8 @@ Authentication uses the process-wide ``DefaultAzureCredential`` through
 code runs locally off the developer's ``az login`` session and in Azure off the
 resource's managed identity. No keys or secrets are stored. Read-only tools
 require a role that can read the target factory; mutation tools additionally
-require write permission and are
-disabled unless both ``ADF_WRITE_ENABLED`` and an explicit factory allowlist permit them.
+require write permission, reach only the callers the access-control file grants
+them to, and change only the factories ``ADF_WRITE_FACTORY_ALLOWLIST`` names.
 
 The target factory comes from ``ADF_FACTORY_MAPPING`` (friendly alias →
 subscription / resource group / factory name). With a single entry it is used
@@ -572,31 +572,26 @@ async def _locate_run(run_id: str, factory: str):
 
 
 def _write_guard(alias: str) -> str | None:
-    """Return a model-facing denial when ADF writes are not explicitly enabled.
+    """Return a model-facing denial when ``alias`` is not a factory writes may change.
 
-    This is enforced inside each mutating tool rather than only in the prompt,
-    so a model mistake or direct tool invocation cannot bypass it.
+    Who may call a mutating tool at all is the access-control file's grant; this
+    names the factories those calls may change. It is enforced inside each
+    mutating tool rather than only in the prompt, so a model mistake or direct
+    tool invocation cannot bypass it.
 
     The denial says only that nothing changed. Tool text can reach the user, and
-    this one used to arrive in chat with the setting names and the allowed
+    this one used to arrive in chat with the setting name and the allowed
     aliases in it, so those go to the server log instead. It has no 'blocked'
-    label either, because the model repeated that too. Both refusals read the
-    same, because telling them apart would itself reveal which factories accept
-    changes.
+    label either, because the model repeated that too.
     """
-    if not bool(getattr(settings, "adf_write_enabled", False)):
-        reason = "ADF_WRITE_ENABLED is off"
-    else:
-        allowed = {
-            str(value).strip()
-            for value in getattr(settings, "adf_write_factory_allowlist", [])
-            if str(value).strip()
-        }
-        if alias in allowed:
-            return None
-        reason = (
-            f"alias not in ADF_WRITE_FACTORY_ALLOWLIST ({', '.join(sorted(allowed)) or 'empty'})"
-        )
+    allowed = {
+        str(value).strip()
+        for value in getattr(settings, "adf_write_factory_allowlist", [])
+        if str(value).strip()
+    }
+    if alias in allowed:
+        return None
+    reason = f"alias not in ADF_WRITE_FACTORY_ALLOWLIST ({', '.join(sorted(allowed)) or 'empty'})"
     logger.warning("ADF write blocked for factory alias '%s': %s", alias, reason)
     return (
         f"[adf-agent] Nothing was changed in factory {_factory_label(alias)}. "
@@ -665,6 +660,106 @@ def _error_text(err) -> str | None:
         code = err.get("errorCode", "")
         return f"error{f' {code}' if code else ''}: {_clean_error(err['message'])}"
     return None
+
+
+# A failed activity's error line is often only ADF's wrapper ("Databricks execution
+# failed ... see run output for details"), while the activity's own report of what
+# went wrong sits in its output, in fields named for it: a notebook's runError, a
+# copy's errors. Any activity type: the field's name says error, exception or
+# failure. Only its text is shown: a string as it is, and from a list or object the
+# strings under keys named message, never the whole structure (a copy's errors carry
+# codes, stack traces and the error line's message again).
+_OUTPUT_ERROR_KEY_RE = re.compile(r"error|exception|fail", re.IGNORECASE)
+_MESSAGE_KEY_RE = re.compile(r"message", re.IGNORECASE)
+_MAX_OUTPUT_ERROR_TEXTS = 3
+# How much of two texts' start must match for them to say the same thing.
+_SAME_TEXT_PREFIX = 150
+
+
+def _message_texts(value, depth: int = 0) -> list[str]:
+    """The human-readable text in an output error field's ``value``."""
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if depth >= 3:
+        return []
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if isinstance(inner, str):
+                if isinstance(key, str) and _MESSAGE_KEY_RE.search(key) and inner.strip():
+                    found.append(inner)
+            elif isinstance(inner, dict | list):
+                found.extend(_message_texts(inner, depth + 1))
+    elif isinstance(value, list):
+        for inner in value:
+            found.extend(_message_texts(inner, depth + 1))
+    return found
+
+
+def _normalized(text) -> str:
+    return " ".join(_clean_error(text).split()).lower()
+
+
+def _says_the_same(text: str, other: str) -> bool:
+    """Whether two normalized texts say the same thing (one starts the other)."""
+    return bool(text) and (
+        text[:_SAME_TEXT_PREFIX] in other or bool(other) and other[:_SAME_TEXT_PREFIX] in text
+    )
+
+
+def _output_error_text(output, err) -> str | None:
+    """What a failed activity's ``output`` says went wrong, as one line, or None.
+
+    The text of its top-level error fields, at most :data:`_MAX_OUTPUT_ERROR_TEXTS`
+    texts, each cleaned and capped like an error message. A text the error line
+    already says (its code or its message) is left out, and so is a repeat, so
+    nothing is printed twice.
+    """
+    if not isinstance(output, dict):
+        return None
+    shown = _normalized(_error_text(err) or "")
+    kept: list[str] = []
+    parts = []
+    for key, value in output.items():
+        if not isinstance(key, str) or not _OUTPUT_ERROR_KEY_RE.search(key):
+            continue
+        texts = []
+        for raw in _message_texts(value):
+            text = _clean_error(raw)
+            normalized = _normalized(text)
+            if any(_says_the_same(normalized, said) for said in (shown, *kept)):
+                continue
+            kept.append(normalized)
+            texts.append(text)
+            if len(kept) == _MAX_OUTPUT_ERROR_TEXTS:
+                break
+        if texts:
+            parts.append(f"{key}: {' | '.join(texts)}")
+        if len(kept) == _MAX_OUTPUT_ERROR_TEXTS:
+            break
+    return f"output {'; '.join(parts)}" if parts else None
+
+
+# What tells one attempt of a failure from the next though the failure is the same:
+# the links and ids that name the attempt.
+_ATTEMPT_ID_RE = re.compile(
+    r"https?://\S+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _failure_lines(activity) -> list[str]:
+    """A failed activity's error line and its output's error fields, each if any."""
+    lines = [_error_text(activity.error)]
+    if activity.status == "Failed":
+        lines.append(_output_error_text(activity.output, activity.error))
+    return [line for line in lines if line]
+
+
+def _same_failure_key(activity) -> tuple:
+    """Equal for two runs of one activity that failed the same way, whatever their
+    links and ids: a retry, or loop iterations that failed alike."""
+    lines = tuple(_ATTEMPT_ID_RE.sub("<id>", line) for line in _failure_lines(activity))
+    return (activity.activity_name, activity.status, lines)
 
 
 def _invoked_text(run) -> str:
@@ -2881,16 +2976,15 @@ def _run_fields(run, indent: str = "  ") -> list[str]:
 
 
 def _activity_lines(acts: list, indent: str = "  ") -> list[str]:
-    """One line per activity run, plus its error and (on success) its output."""
+    """One line per activity run, plus its error (with its output's error fields when
+    it failed) and, on success, its output. Every attempt is listed."""
     out = [f"{indent}activities ({len(acts)}):"]
     for a in acts:
         out.append(
             f"{indent}  • {a.activity_name} [{a.activity_type}] → {a.status} "
             f"(activityRunId={a.activity_run_id})"
         )
-        error_line = _error_text(a.error)
-        if error_line:
-            out.append(f"{indent}      {error_line}")
+        out.extend(f"{indent}      {line}" for line in _failure_lines(a))
         if a.status == "Succeeded" and a.output:
             out.append(f"{indent}      output: {_truncate(a.output)}")
     return out
@@ -3167,17 +3261,38 @@ async def _walk_run_tree(
     # Every child run is expanded, succeeded ones included: a family's
     # "N failed / M succeeded" count is only true if those branches were
     # actually visited. Activity detail stays failures-only so a wide ForEach
-    # does not drown the answer.
+    # does not drown the answer. For the same reason a failure repeated alike (an
+    # activity its retry policy reran, loop iterations that failed the same way) is
+    # printed once, at its last run, with how many times it happened; the run's
+    # details still list every attempt.
+    def _repeat_key(activity) -> tuple | None:
+        if activity.status == "Succeeded" or activity.activity_name in relays:
+            return None
+        return _same_failure_key(activity)
+
+    repeats = Counter(key for key in map(_repeat_key, acts) if key is not None)
+    seen: Counter = Counter()
     for a in acts:
-        if a.status != "Succeeded":
+        key = _repeat_key(a)
+        if key is not None:
+            seen[key] += 1
+        last_of_its_kind = key is None or seen[key] == repeats[key]
+        if a.status != "Succeeded" and last_of_its_kind:
             relayed = a.activity_name in relays
-            suffix = " (failed because its child run below failed)" if relayed else ""
+            times = repeats[key] if key is not None else 1
+            if relayed:
+                suffix = " (failed because its child run below failed)"
+            elif times > 1 and key[2]:
+                suffix = f" ({times} times with the same error, shown once)"
+            elif times > 1:
+                suffix = f" ({times} times)"
+            else:
+                suffix = ""
             lines.append(
                 f"{indent}  • {a.activity_name} [{a.activity_type}] → {a.status}{suffix}"
             )
-            error_line = None if relayed else _error_text(a.error)
-            if error_line:
-                lines.append(f"{indent}      {error_line}")
+            if not relayed:
+                lines.extend(f"{indent}      {line}" for line in _failure_lines(a))
         child_run_id = _child_run_id(a)
         if child_run_id:
             # Noted even past the run budget: those ids are the ones the reader is
@@ -5641,7 +5756,10 @@ async def correlate_incident_with_pipeline_runs(
                          run is ranked against this moment — take it from the
                          ticket, never estimate it.
         incident_number: Optional ticket number (e.g. "INC0002278"), echoed back
-                         so the answer names what was correlated.
+                         so the answer names what was correlated. A ticket looked
+                         up in this conversation is then read as ServiceNow
+                         returned it: its saved text and opened time replace the
+                         two arguments above.
         pipeline_names:  Optional comma-separated pipeline names, for when the
                          caller already knows which ones the ticket means. They
                          are validated against the factory exactly like names
@@ -5653,9 +5771,21 @@ async def correlate_incident_with_pipeline_runs(
         factory:         Optional factory alias. Leave EMPTY to search every
                          configured factory — a ticket rarely says which one.
     """
+    incident_number = (incident_number or "").strip()
+    # A ticket this conversation looked up is in its shared context as ServiceNow
+    # returned it. Its text and opened time win over the ones passed in: those
+    # were copied on by a model, which has been seen to invent an opened time
+    # when the ServiceNow answer it relayed did not show one.
+    saved = None
+    if incident_number:
+        from v1.core.middlewares.shared_context import saved_ticket  # here: no import cycle
+
+        saved = await saved_ticket(incident_number)
+    if saved is not None:
+        incident_text = saved.text or incident_text
+        opened_at = saved.opened_at or opened_at
     raw_text = incident_text or ""
     text = raw_text[:_INCIDENT_MAX_TEXT]
-    incident_number = (incident_number or "").strip()
     explicit = [
         n for n in map(_clean_name, (pipeline_names or "").replace(";", ",").split(",")) if n
     ]
@@ -5786,6 +5916,8 @@ async def correlate_incident_with_pipeline_runs(
     # --- Step 3: render -------------------------------------------------------
     label = f"Incident {incident_number}" if incident_number else "Incident"
     out = [f"[adf-agent] {label} ↔ Data Factory correlation"]
+    if saved is not None:
+        out.append(f"  ticket        : as ServiceNow returned it ({saved.path})")
     if anchor is not None:
         out.append(f"  ticket opened : {_fmt_ts(anchor)}")
         out.append(

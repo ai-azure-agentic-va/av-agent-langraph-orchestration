@@ -1445,29 +1445,16 @@ def test_reporting_format_lives_in_the_formatting_skill() -> None:
     assert "Data Lake answers" in ADLS_SUBAGENT_DESCRIPTION
 
 
-def test_subagent_needs_the_flag_and_an_account() -> None:
+def test_subagent_is_configured_by_an_account() -> None:
+    """An account mapped is all; the access-control file turns the subagent on."""
+
     from v1.core.config import Settings
 
-    assert Settings.model_fields["adls_agent_enabled"].default is False
-    test_cases = [
-        {
-            "flag": False,
-            "mapping": {"lake": _ACCOUNT},
-            "enabled": False,
-            "missing": "ADLS_AGENT_ENABLED",
-        },
-        {"flag": True, "mapping": {}, "enabled": False, "missing": "ADLS_ACCOUNT_MAPPING"},
-        {"flag": True, "mapping": {"lake": _ACCOUNT}, "enabled": True, "missing": None},
-    ]
-    for test_data in test_cases:
+    assert "adls_agent_enabled" not in Settings.model_fields
+    for mapping, configured in (({}, False), ({"lake": _ACCOUNT}, True)):
         # model_construct skips .env.
-        s = Settings.model_construct(
-            adls_agent_enabled=test_data["flag"], adls_account_mapping=test_data["mapping"]
-        )
-        assert s.adls_enabled is test_data["enabled"], test_data
-        assert dict(s.unconfigured_capabilities).get("adls-agent") == test_data["missing"], (
-            test_data
-        )
+        s = Settings.model_construct(adls_account_mapping=mapping)
+        assert s.adls_configured is configured, mapping
 
 
 def test_settings_accept_accounts_with_container_path_lists() -> None:

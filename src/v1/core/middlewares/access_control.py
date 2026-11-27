@@ -1,47 +1,70 @@
-"""Group access control: one policy file, applied by one middleware.
+"""Group access control: one policy file per environment, enforced in every agent.
 
-``ACCESS_CONTROL_CONFIG_PATH`` points at a JSON file (schema version 1, see
-``config/access-control.example.json``). It holds group policy only:
-credentials, endpoints and resource coordinates stay in the environment and Key
-Vault::
+``ACCESS_CONTROL_CONFIG_PATH`` points at a JSON file (schema version 2, see
+``config/access-control.example.json``). Each environment has its own file,
+``config/access-control.<env>.json``, and ``make access-editor`` edits them. The
+file holds group policy only: credentials, endpoints and resource coordinates
+stay in the environment and Key Vault::
 
     {
-      "version": 1,
-      "global": {"blocked_tools": ["ls", "grep"], "blocked_subagents": []},
+      "version": 2,
+      "global": {
+        "subagents": {"servicenow-ticket-agent": true, "adf-agent": false},
+        "blocked_tools": ["ls", "grep"]
+      },
       "groups": {
         "<entra-group-object-id>": {
+          "alias": "A",
           "display_name": "TEAM-A",
           "priority": 200,
           "search_index": "team-a-index",
           "starter_prompts": [{"label": "...", "message": "..."}],
-          "blocked_tools": [],
-          "blocked_subagents": ["adf-agent"]
+          "orchestrator": {"tools": ["read_file", "ai_search_tool"]},
+          "subagents": {
+            "servicenow-ticket-agent": {"tools": ["read_file", "servicenow_list_tickets"]}
+          }
         }
       }
     }
 
-Groups are keyed by Entra object id, which is what the token and Microsoft Graph
-return. ``display_name`` is only a label: the user-context block shows it, and
-the auth-off dev mode accepts it in ``x-dev-groups``. Who may sign in is the
-frontend's decision, not this file's.
+Nothing is given unless the file grants it:
 
-A caller in several groups is resolved by fixed rules, never by JSON order:
+- ``global.subagents`` turns each subagent on or off for the whole deployment;
+  one the file does not list is off. One that is on runs only where its
+  resource is configured (``ADF_FACTORY_MAPPING`` and the like).
+- ``global.blocked_tools`` takes a tool away from every caller, in every agent.
+  A blocked tool the backend registers itself (``read_url``, a subagent's
+  tools) is not registered at all.
+- A group grants, per agent, exactly the tools its members get there: the
+  orchestrator's (``orchestrator``) and, for each subagent it lists, that
+  subagent's. ``task``, the orchestrator's tool for handing work to a
+  subagent, is never listed: the orchestrator has it while the caller has a
+  subagent.
+- A caller in no configured group gets nothing: no tools, subagents, search
+  index or starter prompts. The frontend lets only the groups' members sign in,
+  so such a caller reached the backend some other way, or their groups could not
+  be read.
 
-- blocked tools and subagents: ``global``, which applies to every caller,
-  plus every matched group's lists (deny wins);
-- search index and starter prompts: the highest-priority matched group that
-  sets them. Groups that set different values need different priorities or the
-  file is rejected, so no caller gets an arbitrary group's value. A caller in no
-  such group searches ``AZURE_AI_SEARCH_DEFAULT_INDEX`` and gets no prompts.
+A caller in several configured groups gets the grant of the one with the
+highest ``priority``, whole, and nothing from the others: not their tools,
+subagents, search index or starter prompts. Priorities are unique, so there is
+never a tie.
 
-:class:`AccessControlMiddleware` is the one place restrictions are enforced, for
-tools and subagents alike. Three readers outside the agent's tool calls read the
-file as well: auth keeps only the groups it configures
-(:meth:`AccessPolicy.export_groups`), and ``/starter-prompts`` and
-``ai_search_tool`` ask :func:`caller_access` for a caller's prompts and index. A
-missing or invalid file, or a blocked name the backend does not have
-(:func:`check_blocked_names`), fails startup: running without the file would
-lift every restriction in it.
+Groups are keyed by Entra object id, which is what the token and Microsoft
+Graph return. ``display_name`` labels the group: the user-context block shows
+it. ``alias``, optional, is a short name to know the group by (``INT``): the
+editor and the startup log show it instead of the id. The auth-off dev mode
+accepts either in ``x-dev-groups``. Who may sign in is the frontend's decision,
+not this file's.
+
+:class:`AccessControlMiddleware` is the one place tool and subagent grants are
+enforced; ``v1.core.agent`` gives the orchestrator and each subagent their own.
+Three readers outside the agent's tool calls read the file as well: auth keeps
+only the groups it configures (:meth:`AccessPolicy.export_groups`), and
+``/starter-prompts`` and ``ai_search_tool`` ask :func:`caller_access` for a
+caller's prompts and index. A missing or invalid file, or a name the backend
+does not have (:func:`check_policy_names`), fails startup: running without the
+file would lift every restriction in it.
 """
 
 from __future__ import annotations
@@ -52,6 +75,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
 from deepagents.middleware.subagents import (
@@ -62,6 +86,7 @@ from deepagents.middleware.subagents import (
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import ToolMessage
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -77,12 +102,28 @@ logger = logging.getLogger(__name__)
 
 # deepagents exposes all subagents through a single tool named "task".
 TASK_TOOL_NAME = "task"
+# The agent a grant's ``orchestrator`` section is for; every other agent is a subagent.
+ORCHESTRATOR = "orchestrator"
+# ai_search_tool's name (the tool module imports this one, so it is not imported here).
+SEARCH_TOOL_NAME = "ai_search_tool"
 
 _OBJECT_ID_RE = re.compile(
     r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE
 )
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+# A group's alias: short, so it reads well as a column head and in a log line.
+Alias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
+
+
+def _listed_once(names: tuple[str, ...]) -> tuple[str, ...]:
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(f"lists {', '.join(map(repr, repeated))} more than once")
+    return names
+
+
+Names = Annotated[tuple[Name, ...], AfterValidator(_listed_once)]
 
 
 def is_object_id(value: str) -> bool:
@@ -107,38 +148,101 @@ class StarterPrompt(BaseModel):
     message: Name
 
 
-class Blocked(BaseModel):
-    """Tools, and subagents (``task`` targets), a caller may not use."""
+class ToolGrant(BaseModel):
+    """The tools one agent gets."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    blocked_tools: tuple[Name, ...] = ()
-    blocked_subagents: tuple[Name, ...] = ()
+    tools: Names = ()
 
 
-class GroupPolicy(Blocked):
-    """What members of one Entra group get, and what they may not use."""
+class Grant(BaseModel):
+    """What a caller gets: a search index, starter prompts, and per agent its tools.
 
-    display_name: Name | None = None
-    # Decides search_index and starter_prompts between matched groups; higher wins.
-    priority: int = 0
-    # None: this group does not decide the index.
+    ``subagents`` names each subagent the caller may hand work to, with the
+    tools it gets there; a subagent not named is not theirs.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # None: no index, so ai_search_tool cannot be granted.
     search_index: Name | None = None
-    # None: this group does not decide the prompts. An empty list decides on none.
-    starter_prompts: tuple[StarterPrompt, ...] | None = None
+    starter_prompts: tuple[StarterPrompt, ...] = ()
+    orchestrator: ToolGrant = Field(default_factory=ToolGrant)
+    subagents: dict[Name, ToolGrant] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Grant:
+        if TASK_TOOL_NAME in self.orchestrator.tools:
+            raise ValueError(
+                f"orchestrator.tools lists {TASK_TOOL_NAME!r}: it is never granted by name, "
+                "the orchestrator has it while the caller has a subagent"
+            )
+        if ORCHESTRATOR in self.subagents:
+            raise ValueError(f"subagents lists {ORCHESTRATOR!r}, which is not a subagent")
+        if self.search_index is None and any(
+            SEARCH_TOOL_NAME in grant.tools for grant in self.tool_grants().values()
+        ):
+            raise ValueError(
+                f"grants {SEARCH_TOOL_NAME} but sets no search_index: name the index it searches"
+            )
+        return self
+
+    def tool_grants(self) -> dict[str, ToolGrant]:
+        """Each agent this grant names (the orchestrator first) with its tools."""
+
+        return {ORCHESTRATOR: self.orchestrator, **self.subagents}
+
+
+class GroupPolicy(Grant):
+    """What members of one Entra group get."""
+
+    # A short name to know the group by; the editor and the logs show it.
+    alias: Alias | None = None
+    display_name: Name
+    # Decides between the configured groups a caller is in: the highest wins, whole.
+    priority: int
+
+
+# What a caller in no configured group gets.
+_NOTHING = Grant()
+
+
+class GlobalPolicy(BaseModel):
+    """What holds for every caller."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # Each subagent, on or off. One not listed is off.
+    subagents: dict[Name, bool] = Field(default_factory=dict)
+    # Taken from every caller in every agent, whatever their grant.
+    blocked_tools: Names = ()
 
 
 @dataclass(frozen=True)
 class CallerAccess:
-    """What one caller gets, resolved from their groups."""
+    """What one caller gets: their top group's grant, or nothing."""
 
-    # Configured groups the caller is in, highest priority first.
+    # Configured groups the caller is in, highest priority first. The first one's
+    # grant is the caller's; with none, they get nothing.
     groups: tuple[str, ...]
-    blocked_tools: frozenset[str]
-    blocked_subagents: frozenset[str]
-    # None: the default index applies.
     search_index: str | None
     starter_prompts: tuple[StarterPrompt, ...]
+    # Subagents the caller may hand work to: granted to them, and on in ``global``.
+    subagents: frozenset[str]
+    # The tools the caller gets in each agent: ORCHESTRATOR and each of ``subagents``.
+    tools: Mapping[str, frozenset[str]]
+
+    @property
+    def decided_by(self) -> str | None:
+        """The group whose grant this is; None for a caller in none, who gets nothing."""
+
+        return self.groups[0] if self.groups else None
+
+    def tools_for(self, agent: str) -> frozenset[str]:
+        """The tools the caller gets in ``agent``; none in an agent they lack."""
+
+        return self.tools.get(agent, frozenset())
 
 
 class AccessPolicy(BaseModel):
@@ -146,9 +250,26 @@ class AccessPolicy(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
-    version: Literal[1]
-    global_policy: Blocked = Field(default_factory=Blocked, alias="global")
+    version: Literal[2]
+    global_policy: GlobalPolicy = Field(default_factory=GlobalPolicy, alias="global")
     groups: dict[str, GroupPolicy] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nothing_retired(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        if data.get("version") == 1:
+            raise ValueError(
+                "version 1 is no longer read: version 2 grants each group its subagents and "
+                "tools instead of blocking them (config/access-control.example.json shows it)"
+            )
+        if "fallback" in data:
+            raise ValueError(
+                "fallback is no longer read: a caller in none of the groups gets nothing, "
+                "as the frontend lets only the groups' members sign in. Remove it"
+            )
+        return data
 
     @field_validator("groups", mode="before")
     @classmethod
@@ -167,55 +288,63 @@ class AccessPolicy(BaseModel):
 
     @model_validator(mode="after")
     def _unambiguous(self) -> AccessPolicy:
+        # Each display name and alias names one group: either finds it in x-dev-groups.
         names: dict[str, str] = {}
+        priorities: dict[int, str] = {}
         for key, group in self.groups.items():
-            if group.display_name is None:
-                continue
-            name = group.display_name
-            if is_object_id(name):
-                raise ValueError(f"groups.{key}.display_name {name!r} is an object id")
-            if name.casefold() in names:
-                raise ValueError(
-                    f"display_name {name!r} is used by groups {names[name.casefold()]} and {key}"
-                )
-            names[name.casefold()] = key
-        for field in ("search_index", "starter_prompts"):
-            decided: dict[int, tuple[str, Any]] = {}
-            for key, group in self.groups.items():
-                value = getattr(group, field)
-                if value is None:
+            for field, name in (("display_name", group.display_name), ("alias", group.alias)):
+                if name is None:
                     continue
-                other, other_value = decided.setdefault(group.priority, (key, value))
-                if other_value != value:
-                    raise ValueError(
-                        f"groups {other} and {key} set different {field} at priority "
-                        f"{group.priority}: give one of them a higher priority"
-                    )
+                if is_object_id(name):
+                    raise ValueError(f"groups.{key}.{field} {name!r} is an object id")
+                other = names.setdefault(name.casefold(), key)
+                if other != key:
+                    raise ValueError(f"{field} {name!r} is used by groups {other} and {key}")
+            if group.priority in priorities:
+                raise ValueError(
+                    f"groups {priorities[group.priority]} and {key} share priority "
+                    f"{group.priority}: give each group its own, so a caller in both gets "
+                    "one group's grant"
+                )
+            priorities[group.priority] = key
         return self
+
+    @property
+    def subagents_on(self) -> frozenset[str]:
+        """The subagents ``global`` turns on."""
+
+        return frozenset(name for name, on in self.global_policy.subagents.items() if on)
+
+    def label(self, key: str) -> str:
+        """How group ``key`` is named in the logs: its alias, or else its display name."""
+
+        group = self.groups[key]
+        return group.alias or group.display_name
+
+    def grants(self) -> dict[str, Grant]:
+        """Every grant the file holds, by where it is: ``groups.<id>``."""
+
+        return {f"groups.{key}": group for key, group in self.groups.items()}
 
     def resolve(self, groups: Iterable[str]) -> CallerAccess:
         """What a caller in ``groups`` gets. Entries that are not configured ids are ignored."""
 
         matched = sorted(
             {key for group in groups if (key := group.strip().lower()) in self.groups},
-            key=lambda key: (-self.groups[key].priority, key),
+            key=lambda key: -self.groups[key].priority,
         )
-        blocked_tools = set(self.global_policy.blocked_tools)
-        blocked_subagents = set(self.global_policy.blocked_subagents)
-        for key in matched:
-            blocked_tools.update(self.groups[key].blocked_tools)
-            blocked_subagents.update(self.groups[key].blocked_subagents)
-
-        def deciding(field: str) -> Any:
-            values = (getattr(self.groups[key], field) for key in matched)
-            return next((value for value in values if value is not None), None)
-
+        grant = self.groups[matched[0]] if matched else _NOTHING
+        blocked = frozenset(self.global_policy.blocked_tools)
+        subagents = frozenset(name for name in grant.subagents if name in self.subagents_on)
+        tools = {ORCHESTRATOR: frozenset(grant.orchestrator.tools) - blocked}
+        for name in subagents:
+            tools[name] = frozenset(grant.subagents[name].tools) - blocked
         return CallerAccess(
             groups=tuple(matched),
-            blocked_tools=frozenset(blocked_tools),
-            blocked_subagents=frozenset(blocked_subagents),
-            search_index=deciding("search_index"),
-            starter_prompts=deciding("starter_prompts") or (),
+            search_index=grant.search_index,
+            starter_prompts=grant.starter_prompts,
+            subagents=subagents,
+            tools=MappingProxyType(tools),
         )
 
     def export_groups(
@@ -240,17 +369,18 @@ class AccessPolicy(BaseModel):
             name = (names.get(key) or "").strip()
             if not name or is_object_id(name):
                 name = self.groups[key].display_name
-            if name:
-                keep.add(name)
+            keep.add(name)
         return tuple(sorted(keep))
 
     def dev_groups(self, values: Iterable[str]) -> tuple[str, ...]:
-        """:meth:`export_groups` for the auth-off dev mode, which also takes a display_name."""
+        """:meth:`export_groups` for the auth-off dev mode, which also takes a display
+        name or an alias."""
 
         by_name = {
-            group.display_name.casefold(): key
+            name.casefold(): key
             for key, group in self.groups.items()
-            if group.display_name
+            for name in (group.display_name, group.alias)
+            if name is not None
         }
         return self.export_groups(by_name.get(value.strip().casefold(), value) for value in values)
 
@@ -276,12 +406,14 @@ def load_access_policy(path: str | None = None) -> AccessPolicy:
         raise AccessControlConfigError(
             f"Cannot load the access-control file ACCESS_CONTROL_CONFIG_PATH={path}: {exc}"
         ) from exc
+    ranked = sorted(policy.groups, key=lambda key: -policy.groups[key].priority)
     logger.info(
-        "Access-control policy from %s: %d group(s); blocked for everyone: tools=%s subagents=%s",
+        "Access-control policy from %s: groups, highest priority first: %s; subagents on: "
+        "%s; blocked for everyone: %s; a caller in none of the groups gets nothing",
         path,
-        len(policy.groups),
+        ", ".join(f"{policy.label(key)} ({key})" for key in ranked) or "none",
+        sorted(policy.subagents_on),
         list(policy.global_policy.blocked_tools),
-        list(policy.global_policy.blocked_subagents),
     )
     return policy
 
@@ -296,37 +428,61 @@ def get_access_policy() -> AccessPolicy:
 def caller_access(groups: Iterable[str] | None = None) -> CallerAccess:
     """What the policy gives the caller in ``groups``, by default this run's caller.
 
-    Outside a run, or with no authenticated groups, only the global lists apply.
+    Outside a run, or with no configured group, that is nothing.
     """
 
     return get_access_policy().resolve(groups_from_config() if groups is None else groups)
 
 
-def check_blocked_names(
-    policy: AccessPolicy, *, tools: Iterable[str], subagents: Iterable[str]
-) -> None:
-    """Fail when ``policy`` blocks a tool or subagent this backend does not have.
+def policy_name_problems(policy: AccessPolicy, catalog: Mapping[str, Iterable[str]]) -> list[str]:
+    """Each agent or tool ``policy`` names that this backend does not have.
 
-    A typo would block nothing and leave the capability open. ``tools`` and
-    ``subagents`` are every name the backend can expose, whether or not this
-    deployment turns it on, so one file serves every deployment.
+    ``catalog`` maps each agent (:data:`ORCHESTRATOR` and every subagent,
+    whether or not this deployment registers it) to every tool it can be given.
     """
 
-    known = {"blocked_tools": frozenset(tools), "blocked_subagents": frozenset(subagents)}
-    sections = [("global", policy.global_policy)]
-    sections += [(f"groups.{key}", group) for key, group in policy.groups.items()]
-    unknown = [
-        f"{place}.{field}: {name!r}"
-        for place, section in sections
-        for field, names in known.items()
-        for name in getattr(section, field)
-        if name not in names
+    known = {agent: frozenset(tools) for agent, tools in catalog.items()}
+    subagents = known.keys() - {ORCHESTRATOR}
+    every_tool = frozenset().union(*known.values())
+    problems = [
+        f"global.subagents: {name!r} is not a subagent"
+        for name in policy.global_policy.subagents
+        if name not in subagents
     ]
-    if unknown:
+    problems += [
+        f"global.blocked_tools: {name!r} is not a tool"
+        for name in policy.global_policy.blocked_tools
+        if name not in every_tool
+    ]
+    for place, grant in policy.grants().items():
+        for agent, tools in grant.tool_grants().items():
+            section = ORCHESTRATOR if agent == ORCHESTRATOR else f"subagents.{agent}"
+            if agent not in known:
+                problems.append(f"{place}.subagents: {agent!r} is not a subagent")
+                continue
+            problems += [
+                f"{place}.{section}.tools: {name!r} is not a tool of {agent}"
+                for name in tools.tools
+                if name not in known[agent]
+            ]
+    return problems
+
+
+def check_policy_names(policy: AccessPolicy, catalog: Mapping[str, Iterable[str]]) -> None:
+    """Fail when ``policy`` names an agent or a tool this backend does not have.
+
+    ``catalog`` is as for :func:`policy_name_problems`. A misspelt grant would give
+    nothing and a misspelt block would leave the tool open, so both fail startup.
+    """
+
+    catalog = {agent: frozenset(tools) for agent, tools in catalog.items()}
+    problems = policy_name_problems(policy, catalog)
+    if problems:
+        subagents = sorted(catalog.keys() - {ORCHESTRATOR})
         raise AccessControlConfigError(
-            f"The access-control file blocks names this backend does not have "
-            f"({'; '.join(unknown)}). Tools: {', '.join(sorted(known['blocked_tools']))}. "
-            f"Subagents: {', '.join(sorted(known['blocked_subagents']))}."
+            f"The access-control file names what this backend does not have "
+            f"({'; '.join(problems)}). Subagents: {', '.join(subagents)}. "
+            "`make access-editor` lists every agent's tools."
         )
 
 
@@ -368,44 +524,47 @@ def _error(tool_call: Mapping[str, Any], content: str) -> ToolMessage:
 
 
 class AccessControlMiddleware(AgentMiddleware):
-    """Hide, and refuse, every tool and subagent the policy blocks for this caller.
+    """Offer, and run, only what the policy grants this caller in this agent.
 
-    The compiled agent is one graph for every caller, so this runs on each model
+    One instance serves one agent: ``agent`` is :data:`ORCHESTRATOR` or a
+    subagent's name, fixed when the graph is built. (Nothing on the run config
+    names the agent reliably: a client can set the run's metadata.) The
+    compiled agent is one graph for every caller, so this runs on each model
     call and each tool call, from the caller's groups on the run config:
 
-    1. What the model sees. A blocked tool is removed from the tools it is
-       offered. Subagents are all reached through deepagents' one ``task``
-       tool, which lists them one line each: a blocked subagent's line is cut
-       from it, and ``task`` goes only when no subagent is left (or when
-       ``task`` is itself a blocked tool).
-    2. What runs. A call to a blocked tool, or a ``task`` call to a blocked
-       subagent, gets the error a tool or subagent that does not exist gets.
-       For a restricted caller an unknown name is answered here too, because
-       the stock errors list every registered name, blocked ones included.
+    1. What the model sees. A tool the caller is not granted in this agent is
+       removed from the tools it is offered. In the orchestrator, subagents are
+       all reached through deepagents' one ``task`` tool, which lists them one
+       line each: a subagent the caller lacks has its line cut, and ``task``
+       goes when the caller has none of them.
+    2. What runs. A call to a tool the caller is not granted here, or a
+       ``task`` call to a subagent they lack, gets the error a tool or subagent
+       that does not exist gets, as does a name the agent does not have (the
+       stock errors list every registered name).
 
     Nothing is said to the model or the user about what is missing, and every
-    name comes from the file, so blocking another tool or subagent, including
-    one added later, is a configuration change. deepagents' ``ls`` and ``grep``
-    are tools of their own, not shell commands (its one shell tool,
-    ``execute``, exists only with a sandbox backend, which this agent does not
-    use), so they are blocked like any other tool. ``read_file`` also opens the
-    skills and the history summarization offloads: blocking it takes those away
-    too.
+    grant comes from the file, so granting or taking away a tool or subagent,
+    including one added later, is a configuration change. An agent the file
+    does not name gets no tools at all. deepagents' ``ls`` and ``grep`` are
+    tools of their own, not shell commands (its one shell tool, ``execute``,
+    exists only with a sandbox backend, which this agent does not use).
+    ``read_file`` also opens the skills, the history summarization offloads
+    and large tool results saved to files: without it those are gone too.
 
-    ``v1.core.agent`` adds an instance to every stack deepagents builds (the
-    orchestrator and each declarative subagent) through the harness profile,
-    inner of that stack's other middleware, so it is the last to change the
-    model's tools and the last wrapper before a tool runs. A compiled subagent
-    builds its own stack and has to add it there.
+    ``v1.core.agent`` puts the orchestrator's instance last in its middleware,
+    and each subagent's last in that subagent's, but for the SharedContextMiddleware
+    and HandoverScopeMiddleware inside it, which change no tool. So each is the last to change the model's
+    tools and the last wrapper before a tool runs. A compiled subagent builds its
+    own stack and has to add it there.
 
     ``task_subagents`` are the subagents behind the ``task`` tool, in the order
-    deepagents lists them; deepagents' own helper rebuilds each one's line, so a
-    blocked one's line can be cut out exactly. A stack without ``task`` ignores
-    them.
+    deepagents lists them; deepagents' own helper rebuilds each one's line, so
+    a line can be cut out exactly. Only the orchestrator's instance uses them.
     """
 
-    def __init__(self, *, task_subagents: Iterable[Mapping[str, Any]] = ()) -> None:
+    def __init__(self, agent: str, *, task_subagents: Iterable[Mapping[str, Any]] = ()) -> None:
         super().__init__()
+        self.agent = agent
         self._listing = {
             spec["name"]: _describe_subagent_for_tool(
                 spec["name"], spec["description"], forked=_is_forked(spec)
@@ -413,20 +572,20 @@ class AccessControlMiddleware(AgentMiddleware):
             for spec in task_subagents
         }
 
-    def _allowed_subagents(self, blocked: frozenset[str]) -> list[str]:
-        return [name for name in self._listing if name not in blocked]
+    def _delegates(self, name: str | None) -> bool:
+        return self.agent == ORCHESTRATOR and name == TASK_TOOL_NAME
 
-    def _task_tool(self, tool: Any, blocked: frozenset[str]) -> Any | None:
-        """``task`` without the blocked subagents' lines; None to hide it."""
+    def _allowed_subagents(self, access: CallerAccess) -> list[str]:
+        return [name for name in self._listing if name in access.subagents]
 
-        hidden = [name for name in self._listing if name in blocked]
-        if not self._allowed_subagents(blocked):
+    def _task_tool(self, tool: Any, allowed: list[str]) -> Any | None:
+        """``task`` listing only the ``allowed`` subagents; None to hide it."""
+
+        if not allowed:
             if not self._listing:
-                logger.error(
-                    "The task tool is offered without its subagent list, so it is "
-                    "hidden from a caller with blocked subagents."
-                )
+                logger.error("The task tool is offered without its subagent list, so it is hidden.")
             return None
+        hidden = [name for name in self._listing if name not in allowed]
         if not hidden:
             return tool
         description = getattr(tool, "description", None)
@@ -437,8 +596,8 @@ class AccessControlMiddleware(AgentMiddleware):
             if trimmed is None:
                 logger.error(
                     "The task tool's description does not list subagent %s the way "
-                    "deepagents renders it, so task is hidden from a caller blocked "
-                    "from it rather than shown with it.",
+                    "deepagents renders it, so task is hidden from a caller who lacks it "
+                    "rather than shown with it.",
                     name,
                 )
                 return None
@@ -447,58 +606,55 @@ class AccessControlMiddleware(AgentMiddleware):
 
     def _restricted(self, request: ModelRequest) -> ModelRequest:
         access = caller_access()
-        if not (access.blocked_tools or access.blocked_subagents):
-            return request
+        granted = access.tools_for(self.agent)
         tools = []
         for tool in request.tools:
             name = _tool_name(tool)
-            if name in access.blocked_tools:
-                continue
-            if name == TASK_TOOL_NAME and access.blocked_subagents:
-                tool = self._task_tool(tool, access.blocked_subagents)
+            if self._delegates(name):
+                tool = self._task_tool(tool, self._allowed_subagents(access))
                 if tool is None:
                     continue
+            elif name not in granted:
+                continue
             tools.append(tool)
         return request.override(tools=tools)
 
     def _refusal(self, request: Any) -> ToolMessage | None:
-        """The error for a call this caller may not make, or None to let it run."""
+        """The error for a call this caller may not make here, or None to let it run."""
 
         access = caller_access()
-        if not (access.blocked_tools or access.blocked_subagents):
-            return None
         call = request.tool_call
         name = call.get("name")
-        if name in access.blocked_tools:
+        if self._delegates(name):
+            allowed = self._allowed_subagents(access)
+            if request.tool is None or not allowed:
+                return _error(call, f"Error: {name} is not a valid tool.")
+            subagent_type = (call.get("args") or {}).get("subagent_type")
+            if subagent_type in allowed:
+                return None
+            if subagent_type in self._listing:
+                logger.warning(
+                    "Refused task delegation to %s, which the access-control policy does "
+                    "not grant this caller.",
+                    subagent_type,
+                )
+            # deepagents' wording for a subagent that does not exist, listing only these.
+            allowed_types = ", ".join(f"`{subagent}`" for subagent in allowed)
+            return _error(
+                call,
+                f"We cannot invoke subagent {subagent_type} because it does not exist, the "
+                f"only allowed types are {allowed_types}",
+            )
+        if request.tool is not None and name in access.tools_for(self.agent):
+            return None
+        if request.tool is not None:
             logger.warning(
-                "Refused a call to %s, which the access-control policy blocks for this caller.",
+                "Refused a call to %s in %s, which the access-control policy does not grant "
+                "this caller.",
                 name,
+                self.agent,
             )
-            return _error(call, f"Error: {name} is not a valid tool.")
-        if request.tool is None:
-            # Unknown to the agent. The stock error would list every registered tool.
-            return _error(call, f"Error: {name} is not a valid tool.")
-        if name != TASK_TOOL_NAME or not access.blocked_subagents:
-            return None
-        subagent_type = (call.get("args") or {}).get("subagent_type")
-        allowed = self._allowed_subagents(access.blocked_subagents)
-        if subagent_type in allowed:
-            return None
-        if subagent_type in access.blocked_subagents:
-            logger.warning(
-                "Refused task delegation to %s, which the access-control policy blocks "
-                "for this caller.",
-                subagent_type,
-            )
-        if not allowed:
-            return _error(call, f"Error: {name} is not a valid tool.")
-        # deepagents' wording for a subagent that does not exist, listing only these.
-        allowed_types = ", ".join(f"`{subagent}`" for subagent in allowed)
-        return _error(
-            call,
-            f"We cannot invoke subagent {subagent_type} because it does not exist, the "
-            f"only allowed types are {allowed_types}",
-        )
+        return _error(call, f"Error: {name} is not a valid tool.")
 
     def wrap_model_call(
         self,
@@ -524,15 +680,20 @@ class AccessControlMiddleware(AgentMiddleware):
 
 
 __all__ = [
+    "ORCHESTRATOR",
+    "SEARCH_TOOL_NAME",
     "TASK_TOOL_NAME",
     "AccessControlConfigError",
     "AccessControlMiddleware",
     "AccessPolicy",
     "CallerAccess",
+    "GlobalPolicy",
+    "Grant",
     "GroupPolicy",
     "StarterPrompt",
+    "ToolGrant",
     "caller_access",
-    "check_blocked_names",
+    "check_policy_names",
     "get_access_policy",
     "load_access_policy",
 ]

@@ -9,12 +9,15 @@ description: >-
 # Incident correlation — the ticket's own words, and time as a LEAD only
 
 When the task carries a ServiceNow incident, call
-correlate_incident_with_pipeline_runs with the ticket text passed through
-UNCHANGED and opened_at exactly as the ticket states it. Do NOT summarize the
-text first: pipeline names and run GUIDs are read out of it and a paraphrase
-deletes them. Do NOT supply an opened_at the ticket did not give you — every
-run is ranked against that moment, so if the task text carries no creation
-timestamp, say so and ask for it instead of estimating one. The window is 30
+correlate_incident_with_pipeline_runs with its incident_number, the ticket text
+passed through UNCHANGED and opened_at exactly as the ticket states it. Do NOT
+summarize the text first: pipeline names and run GUIDs are read out of it and a
+paraphrase deletes them. Do NOT supply an opened_at the ticket did not give you —
+every run is ranked against that moment. A ticket looked up earlier in the
+conversation is read by the tool itself, as ServiceNow returned it, from its
+number: call it with the number even when the task carries no text or creation
+timestamp, and only if the tool then reports the timestamp missing, say so and
+ask for it instead of estimating one. The window is 30
 minutes before to 30 minutes after that timestamp: leave minutes_before /
 minutes_after at their defaults unless the USER asked for a different window,
 and never widen it on your own.

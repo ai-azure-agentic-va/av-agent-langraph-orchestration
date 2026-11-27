@@ -39,6 +39,18 @@ from v1.core.middlewares.safety import SAFETY_CLASSIFIER_SYSTEM_PROMPT
 _CUT_OFF_CALL_ID = "call_cut_off"
 _RECOVERED = "Back on track."
 
+# The one group access-control.test.json configures, which `make test` runs with: it
+# grants every tool and subagent. A run whose caller is in no configured group gets
+# nothing, so a test that drives the real agent runs as a member (_caller_config).
+_TEST_GROUP = "7e57a11a-0000-4000-8000-00000000007e"
+
+
+def _caller_config(**configurable: Any) -> dict[str, Any]:
+    """A run config whose caller is in the test file's group, plus ``configurable``."""
+
+    caller = {"identity": "user:tester", "groups": [_TEST_GROUP]}
+    return {"configurable": {"langgraph_auth_user": caller, **configurable}}
+
 
 def _unanswered_tool_call_ids(messages: list[BaseMessage]) -> list[str]:
     """Tool-call ids Azure OpenAI 400s on: each must be answered by the
@@ -120,13 +132,15 @@ def _stand_in_model(replies: list[AIMessage]) -> _AzureStandIn:
 def _agent(model: _AzureStandIn) -> Iterator[Any]:
     # Patched for the whole test, not just the build: the safety classifier
     # fetches get_azure_chat_model() on every turn.
-    saved = (agent_mod.get_azure_chat_model, agent_mod.ai_search_tool)
+    saved = (agent_mod.get_azure_chat_model, agent_mod.ORCHESTRATOR_TOOLS)
     agent_mod.get_azure_chat_model = lambda: model
-    agent_mod.ai_search_tool = _search_that_dies
+    agent_mod.ORCHESTRATOR_TOOLS = tuple(
+        _search_that_dies if real.name == _search_that_dies.name else real for real in saved[1]
+    )
     try:
         yield agent_mod._build_agent_sync(InMemorySaver())
     finally:
-        agent_mod.get_azure_chat_model, agent_mod.ai_search_tool = saved
+        agent_mod.get_azure_chat_model, agent_mod.ORCHESTRATOR_TOOLS = saved
 
 
 def _user(text: str) -> dict[str, Any]:
@@ -154,7 +168,7 @@ def test_thread_recovers_after_a_cut_off_tool_call() -> None:
             AIMessage(content=_RECOVERED),
         ]
     )
-    config = {"configurable": {"thread_id": "cut-off-thread"}}
+    config = _caller_config(thread_id="cut-off-thread")
 
     async def _scenario(graph: Any) -> None:
         # Turn 1: the tool dies mid-call, leaving the tool call unanswered.

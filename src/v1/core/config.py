@@ -18,11 +18,13 @@ class Settings(BaseSettings):
         default=None,
         alias="ACCESS_CONTROL_CONFIG_PATH",
         description=(
-            "Path to the access-control JSON file: per Entra group, the search index, "
-            "starter prompts, and blocked tools and subagents, plus tools and subagents "
-            "blocked for everyone (see v1.core.middlewares.access_control and "
-            "config/access-control.example.json). Required: unset, or a file that is "
-            "missing or invalid, fails startup."
+            "Path to this environment's access-control JSON file "
+            "(config/access-control.<env>.json): which subagents are on, the tools "
+            "blocked for everyone and, per Entra group, the search index, starter "
+            "prompts, subagents and each agent's tools (see "
+            "v1.core.middlewares.access_control and config/access-control.example.json; "
+            "`make access-editor` edits it). Required: unset, or a file that is missing "
+            "or invalid, fails startup."
         ),
     )
 
@@ -34,10 +36,10 @@ class Settings(BaseSettings):
             "JSON object mapping a friendly factory alias to the coordinates of an "
             "Azure Data Factory the adf-agent may query, e.g. "
             '{"finance-dev": {"subscription_id": "...", "resource_group": "...", '
-            '"factory_name": "..."}}. Empty (default) disables the ADF subagent '
-            "entirely: it is not registered on the orchestrator, so its "
-            "description, the only ADF routing text the orchestrator sees, "
-            "is never offered."
+            '"factory_name": "..."}}. Empty (default) leaves the ADF subagent out '
+            "even where the access-control file turns it on: it is not registered "
+            "on the orchestrator, so its description, the only ADF routing text the "
+            "orchestrator sees, is never offered."
         ),
     )
     adf_default_factory: str | None = Field(
@@ -50,22 +52,15 @@ class Settings(BaseSettings):
             "factories and no default the tools ask the model to pass factory=<alias>."
         ),
     )
-    adf_write_enabled: bool = Field(
-        default=False,
-        alias="ADF_WRITE_ENABLED",
-        description=(
-            "Master switch for ADF mutations (trigger start/stop and pipeline rerun). "
-            "False by default. Read-only ADF tools remain available when this is false."
-        ),
-    )
     adf_write_factory_allowlist: StringList = Field(
         default_factory=list,
         alias="ADF_WRITE_FACTORY_ALLOWLIST",
         description=(
-            "Comma-separated ADF_FACTORY_MAPPING aliases on which mutation tools may "
-            "operate. ADF_WRITE_ENABLED=true is not sufficient by itself: an empty "
-            "allowlist denies every write, so each writable factory must be named "
-            "explicitly."
+            "Comma-separated ADF_FACTORY_MAPPING aliases on which the mutation tools "
+            "(manage_trigger_states, rerun_failed_pipeline) may operate. Who gets those "
+            "tools is the access-control file's grant; this names where they may write. "
+            "An empty allowlist denies every write, so each writable factory must be "
+            "named explicitly."
         ),
     )
     adf_inventory_cache_seconds: float = Field(
@@ -79,31 +74,7 @@ class Settings(BaseSettings):
             "30 s old. 0 or less turns the reuse off."
         ),
     )
-    # Source-to-Target Mapping authoring (sttm-agent)
-    sttm_agent_enabled: bool = Field(
-        default=False,
-        alias="STTM_AGENT_ENABLED",
-        description=(
-            "Turns the sttm-agent on: Data Dictionary and STTM authoring sessions. "
-            "Off by default. Which groups may use it is set in the access-control "
-            "file, not here."
-        ),
-    )
-    sttm_download_base_url: str = Field(
-        default="/api/sttm/files",
-        alias="STTM_DOWNLOAD_BASE_URL",
-        description=(
-            "Where the download links to the workbooks the sttm-agent builds point: "
-            "this backend's /sttm/files route as the frontend reaches it (its /api "
-            "proxy by default). A link is this, a slash and the file's id."
-        ),
-    )
     # Azure Data Lake Storage (adls-agent)
-    adls_agent_enabled: bool = Field(
-        default=False,
-        alias="ADLS_AGENT_ENABLED",
-        description="Turns the adls-agent on. Off by default; also needs ADLS_ACCOUNT_MAPPING.",
-    )
     adls_account_mapping: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
         alias="ADLS_ACCOUNT_MAPPING",
@@ -112,7 +83,8 @@ class Settings(BaseSettings):
             '"https://acct.dfs.core.windows.net", "containers": {"lnd": ["loansys", "savings"]}}}. '
             'Paths can also be one comma-separated string; "*" allows the whole container. '
             'The older {"filesystem": "adls"} form uses ADLS_ALLOWED_PATH_PREFIXES. '
-            "Empty (default) turns the ADLS subagent off."
+            "Empty (default) leaves the ADLS subagent out even where the access-control "
+            "file turns it on."
         ),
     )
     adls_default_account: str | None = Field(
@@ -141,6 +113,43 @@ class Settings(BaseSettings):
         alias="ADLS_IGNORED_FILE_PATTERNS",
         description="Comma-separated file-name patterns the adls-agent never lists, e.g. '*.sig'.",
     )
+    # Databricks (databricks-agent). Every call authenticates as the app (shared Azure
+    # credential); the caller is recorded in query tags and the app log.
+    databricks_workspace_mapping: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        alias="DATABRICKS_WORKSPACE_MAPPING",
+        description=(
+            'Alias -> Databricks workspace, in menu order, e.g. {"claims-prod": {"label": '
+            '"Invoices", "host": "https://adb-1.2.azuredatabricks.net", "sql_warehouse_id": '
+            '"abc123", "data_allowlist": "claims.core", "jobs_enabled": true}}. Only host and '
+            "sql_warehouse_id are required; each entry is checked by "
+            "v1.core.tools.databricks.workspace_mapping.validate_entry and a bad one is "
+            "skipped. The first is the default. Like ADF factories, every workspace is available to anyone the "
+            "access-control file lets use the databricks-agent. Empty (default) leaves the "
+            "Databricks subagent out even where the access-control file turns it on."
+        ),
+    )
+    databricks_sql_timeout_seconds: float = Field(
+        default=50,
+        alias="DATABRICKS_SQL_TIMEOUT_SECONDS",
+        description="SQL statement timeout; the statement is cancelled after this.",
+    )
+    databricks_sql_poll_interval_seconds: float = Field(
+        default=1,
+        alias="DATABRICKS_SQL_POLL_INTERVAL_SECONDS",
+        description="How often a running SQL statement is polled.",
+    )
+    databricks_sql_max_rows_to_model: int = Field(
+        default=50,
+        ge=1,
+        alias="DATABRICKS_SQL_MAX_ROWS_TO_MODEL",
+        description="Rows of a query result returned to the model.",
+    )
+    databricks_jobs_timeout_seconds: float = Field(
+        default=30,
+        alias="DATABRICKS_JOBS_TIMEOUT_SECONDS",
+        description="Databricks Jobs API timeout.",
+    )
     #Openai Config
     # Reasoning effort for gpt-5.x deployments. "none" turns the model into a
     # plain (non-reasoning) chat model — no hidden reasoning tokens — AND is what
@@ -165,6 +174,22 @@ class Settings(BaseSettings):
     # `max_completion_tokens` — the field gpt-5 / reasoning deployments require.
     ai_llm_default_max_tokens: int = Field(
         default=10000, alias="AI_LLM_DEFAULT_MAX_TOKENS"
+    )
+    # The deployment that writes the short summary the UI shows first for a long
+    # final answer (AnswerSummaryMiddleware). Blank or unset turns it off: no extra call.
+    answer_summary_deployment: str | None = Field(default=None, alias="ANSWER_SUMMARY_DEPLOYMENT")
+    # Its reasoning effort: 'none' is reasoning off, as the orchestrator runs. No
+    # temperature is ever sent with it (a reasoning gpt-5.x deployment 400s on any but
+    # the default); blank omits the param.
+    answer_summary_reasoning_effort: str | None = Field(
+        default="none", alias="ANSWER_SUMMARY_REASONING_EFFORT"
+    )
+    # The deployment that draws the overview of a complex turn for the UI's View details
+    # panel (TurnOverviewMiddleware), in the background after the run. Blank or unset
+    # turns it off: no call, no overview. Its reasoning effort as the summary's.
+    turn_overview_deployment: str | None = Field(default=None, alias="TURN_OVERVIEW_DEPLOYMENT")
+    turn_overview_reasoning_effort: str | None = Field(
+        default="none", alias="TURN_OVERVIEW_REASONING_EFFORT"
     )
 
     # --- Safety gate --------------------------------------------------------
@@ -240,17 +265,6 @@ class Settings(BaseSettings):
     )
 
     # --- read_url tool ------------------------------------------------------
-    url_reader_enabled: bool = Field(
-        default=False,
-        alias="URL_READER_ENABLED",
-        description=(
-            "Register the read_url tool (fetch a web page as Markdown). OFF by "
-            "default: it is an egress/SSRF surface (hardened with IP pinning + an "
-            "internal-address screen, but still reaches arbitrary public hosts). "
-            "Enable per environment after validating, ideally alongside "
-            "URL_READER_ALLOWED_DOMAINS to restrict egress."
-        ),
-    )
     url_reader_allowed_domains: StringList = Field(
         default_factory=list,
         alias="URL_READER_ALLOWED_DOMAINS",
@@ -404,18 +418,6 @@ class Settings(BaseSettings):
         ),
         description="The API key for the Azure Search service."
     )
-    azure_ai_search_default_index: str = Field(
-        default="documents",
-        validation_alias=AliasChoices(
-        "AZURE_AI_SEARCH_DEFAULT_INDEX",
-        "AZURE_SEARCH_DEFAULT_INDEX",
-        ),
-        description=(
-            "The default Azure Search index name to query if no index is specified. "
-            "This should match the name of the index you created and populated with your documents. "
-            "You can override this on a per-query basis if you have multiple indexes."
-        )
-    )
     #TODO fix
     azure_vector_field_name: str = Field(
         default="content_vector",
@@ -513,54 +515,30 @@ class Settings(BaseSettings):
         description="The API version to use for Azure OpenAI embedding requests.",
     )
 
-    # --- Optional capabilities ---------------------------------------------
-    # An optional capability is wired end to end or not at all: its subagent
-    # joins the roster in ``v1.core.subagents`` only when its flag below says
-    # so. The orchestrator learns of a capability only from that subagent's
-    # description, so the model is never told about one whose backing resource
-    # is unconfigured (which would surface as a delegation that fails at
-    # tool-call time).
+    # --- Subagent resources ------------------------------------------------
+    # The access-control file turns each subagent on or off. One that needs a
+    # resource is registered (``v1.core.agent``) only where its setting below is
+    # set too: the orchestrator learns of a subagent only from its description,
+    # so it is never told about one whose resource is missing (which would
+    # surface as a delegation that fails at tool-call time).
 
     @property
-    def adf_enabled(self) -> bool:
-        """Whether the ADF subagent has a factory to talk to."""
+    def adf_configured(self) -> bool:
+        """Whether ADF_FACTORY_MAPPING gives the adf-agent a factory to talk to."""
 
         return bool(self.adf_factory_mapping)
 
     @property
-    def adls_enabled(self) -> bool:
-        """Whether the ADLS subagent is on and has an account to read."""
+    def adls_configured(self) -> bool:
+        """Whether ADLS_ACCOUNT_MAPPING gives the adls-agent an account to read."""
 
-        return self.adls_agent_enabled and bool(self.adls_account_mapping)
-
-    @property
-    def sttm_enabled(self) -> bool:
-        """Whether the STTM authoring subagent is on. It needs no Azure resource."""
-
-        return self.sttm_agent_enabled
+        return bool(self.adls_account_mapping)
 
     @property
-    def unconfigured_capabilities(self) -> tuple[tuple[str, str], ...]:
-        """(subagent name, setting that would enable it) for each capability off here.
+    def databricks_configured(self) -> bool:
+        """Whether DATABRICKS_WORKSPACE_MAPPING maps a workspace for the databricks-agent."""
 
-        A skipped subagent is otherwise invisible from the outside (the model
-        just routes its questions to ai_search_tool), so ``v1.core.agent`` states
-        the roster and what is missing once at build time.
-        """
-
-        return tuple(
-            (name, setting_name)
-            for name, setting_name, enabled in (
-                ("adf-agent", "ADF_FACTORY_MAPPING", self.adf_enabled),
-                (
-                    "adls-agent",
-                    "ADLS_ACCOUNT_MAPPING" if self.adls_agent_enabled else "ADLS_AGENT_ENABLED",
-                    self.adls_enabled,
-                ),
-                ("sttm-agent", "STTM_AGENT_ENABLED", self.sttm_enabled),
-            )
-            if not enabled
-        )
+        return bool(self.databricks_workspace_mapping)
 
 
 @lru_cache

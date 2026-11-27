@@ -16,10 +16,6 @@ import httpx
 
 import v1.core.tools.url_reader.url_reader as m
 
-# The tool ships disabled by default; enable it for the fetch tests.
-m.settings.url_reader_enabled = True
-
-
 # --- fakes -------------------------------------------------------------------
 
 def _install_dns(mapping):
@@ -245,13 +241,8 @@ def test_http_error_and_timeout_are_graceful() -> None:
         restore_dns()
 
 
-def test_disabled_and_empty() -> None:
-    orig = m.settings.url_reader_enabled
-    m.settings.url_reader_enabled = False
-    try:
-        assert "not available" in _read("https://example.com").lower()
-    finally:
-        m.settings.url_reader_enabled = orig
+def test_empty() -> None:
+    # Who may call the tool at all is the access-control file's grant.
     assert "no url" in _read("   ").lower()
 
 

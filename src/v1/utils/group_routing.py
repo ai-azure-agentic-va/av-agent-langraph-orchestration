@@ -4,7 +4,7 @@ The caller's groups come from the principal that auth stamps as
 ``langgraph_auth_user``. Auth exports only the groups the access-control policy
 configures (see ``v1.utils.auth._mapped_groups``), so the full AD inventory
 never reaches run configs or the UI. What those groups mean (search index,
-starter prompts, blocked tools and subagents) is decided by
+starter prompts, the tools and subagents they grant) is decided by
 ``v1.core.middlewares.access_control``. Two call sites read the groups
 differently, so this module exposes both extractors:
 

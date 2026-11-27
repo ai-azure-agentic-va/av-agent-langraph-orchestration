@@ -9,6 +9,11 @@ subagents, served through the LangGraph platform API.
 - **Deep-agent orchestration** — a top-level agent plans and delegates to
   subagents, each with its own tools and prompt.
 - **Knowledge-base retrieval** — grounded answers with cited sources.
+- **Shared context** — the agents of a conversation keep files for each other in
+  `/context/`, a folder stored in the platform's database per conversation:
+  the ticket, run or table being worked on, read with the file tools when needed;
+  a listing shows who last changed each file, when and for what task.
+  The file tools write nowhere else.
 - **Tool integrations** — subagents call external systems through a typed tool
   layer with mocked fixtures for local development.
 - **Streaming** — token and progress events stream to the client, including
@@ -35,6 +40,31 @@ All environment-specific settings — model endpoints, search indexes, auth, and
 integration credentials — are supplied via environment variables, loaded from a
 `.env` file at startup. No client- or environment-specific values are committed
 to the source tree.
+
+## Access control
+
+Which subagents and tools each user gets is set per environment in a JSON file,
+`config/access-control.<env>.json`, picked by `ACCESS_CONTROL_CONFIG_PATH`
+(`config/access-control.example.json` shows the format). A user in several
+configured groups gets the grant of their highest-priority group, whole; a user
+in none gets nothing (the frontend lets only the groups' members sign in). Each
+group can have an `alias`, a short name such as `INT` that the editor and the
+logs show instead of its object id. Nothing is given unless the file grants it,
+and a missing or invalid file stops the backend from starting.
+
+To edit the files, run the local editor and open the page it prints:
+
+```bash
+make access-editor        # or: uv run python tools/access_editor/server.py
+```
+
+It checks each change with the backend's own validation and shows the diff
+before saving. The file is baked into the image, so a saved change takes effect
+with the environment's next deploy.
+
+The editor lists the agents and tools the code has when it starts. A new tool or
+subagent shows up after a restart and stays off for everyone until the file
+grants it (a new subagent must also be switched on in `global.subagents`).
 
 ## Testing
 

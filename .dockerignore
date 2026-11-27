@@ -9,6 +9,10 @@
 !.env.example
 !.env.sample
 infra/.env.deploy.example
+# Local agent workspace (plans, reports): never part of the image
+.superpowers/
+# The local access-control editor (make access-editor): a dev tool, not the app
+tools/access_editor/
 
 # Python / build
 .venv/

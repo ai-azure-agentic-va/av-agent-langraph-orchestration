@@ -1,27 +1,34 @@
 """Tests for group access control (``v1.core.middlewares.access_control``).
 
-- The file: schema version 1, no unknown keys, groups keyed by Entra object id
-  (any case), display names unique and not GUID-shaped, and groups on the same
-  priority must agree on the search index and the starter prompts. An unset
-  path, or a missing or invalid file, fails the load.
-- A caller's groups: every matched group's blocked lists are added to the
-  global ones (deny wins); the search index and the starter prompts come from
-  the highest-priority group that sets them.
+- The file: schema version 2 (version 1 is refused with a pointer to it), no
+  unknown keys, no ``fallback`` (refused with a pointer to why), groups keyed by
+  Entra object id (any case), each with a display name and, optionally, an alias,
+  each its own and not GUID-shaped, and a priority of its own. A grant never
+  names ``task``, never takes the orchestrator for a subagent, and grants
+  ``ai_search_tool`` only with a search index. An unset path, or a missing or
+  invalid file, fails the load.
+- A caller's grant: the highest-priority configured group's, whole, with
+  nothing from the others; nothing for a caller in none. ``global`` turns
+  subagents off and takes its blocked tools from every agent on top.
 - The groups auth keeps: configured ids only, each with a name; a group named
   after another group, or after its id, is never taken for it.
-- The readers outside the agent: ``ai_search_tool`` searches the caller's index
-  and ``/starter-prompts`` returns the caller's prompts.
-- AccessControlMiddleware, driven with stand-in requests: a blocked tool is not
-  offered, and a blocked subagent's line is cut from the ``task`` description,
-  which goes only when no subagent is left (or when it cannot cut the line). A
-  call to a blocked tool or subagent is refused in the words used for one that
-  does not exist, and so is an unknown name for a restricted caller.
-- ``check_blocked_names`` rejects a blocked name the backend does not have.
+- The readers outside the agent: ``ai_search_tool`` searches the index of the
+  caller's grant (and nothing without one) and ``/starter-prompts`` returns the
+  grant's prompts.
+- AccessControlMiddleware, driven with stand-in requests: each agent is offered
+  only the tools the caller is granted in it; in the orchestrator a subagent
+  the caller lacks has its line cut from the ``task`` description, which goes
+  when no subagent is left (or when the line cannot be cut). A call to a tool
+  or subagent not granted is refused in the words used for one that does not
+  exist, and so is an unknown name.
+- ``check_policy_names`` rejects a name the backend does not have, checked
+  against ``access_catalog()``, which lists each agent's tools.
 
 The end-to-end tests build the REAL agent (``_build_agent_sync``) around the
-stand-in model from ``test_patch_tool_calls`` and check the policy holds in the
-orchestrator and in a subagent, and that the agent has no general-purpose
-subagent.
+stand-in model from ``test_patch_tool_calls``: the grant holds in the
+orchestrator and in a subagent, a caller in no group is offered nothing, each
+stack is built with exactly the tools the catalog lists for it, and the agent
+has no general-purpose subagent.
 
 Runs standalone (``python test_access_control.py``) or under pytest.
 """
@@ -33,7 +40,7 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -58,20 +65,33 @@ import v1.api.routes.starter_prompts as starter_prompts_module
 import v1.core.agent as agent_mod
 import v1.core.middlewares.access_control as ac
 import v1.core.tools.ai_search.ai_search as ais
+from v1.core.access_catalog import FILE_TOOLS, access_catalog
 from v1.core.config import get_settings
 from v1.core.middlewares.access_control import (
+    ORCHESTRATOR,
     TASK_TOOL_NAME,
     AccessControlConfigError,
     AccessControlMiddleware,
     AccessPolicy,
-    check_blocked_names,
+    check_policy_names,
     get_access_policy,
     load_access_policy,
+    policy_name_problems,
 )
+from v1.core.middlewares.handover_scope import HandoverScopeMiddleware
 from v1.core.middlewares.safety import SAFETY_CLASSIFIER_SYSTEM_PROMPT
-from v1.core.subagents import ADF_SUBAGENT, ADLS_SUBAGENT, SERVICENOW_SUBAGENT, STTM_SUBAGENT
+from v1.core.middlewares.shared_context import SharedContextMiddleware
+from v1.core.subagents import (
+    ADF_SUBAGENT,
+    ADLS_SUBAGENT,
+    ALL_SUBAGENTS,
+    DATABRICKS_SUBAGENT,
+    SERVICENOW_SUBAGENT,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
+# The file `make test` runs with (TEST_ENV's ACCESS_CONTROL_CONFIG_PATH).
+_TEST_FILE = Path(__file__).with_name("access-control.test.json")
 
 # Hex letters in every id, so the case-insensitivity checks mean something.
 _TEAM_A = "a1b2c3d4-1111-4111-8111-11111111111a"
@@ -86,26 +106,68 @@ _GP = GENERAL_PURPOSE_SUBAGENT["name"]
 _SERVICENOW = SERVICENOW_SUBAGENT["name"]
 _ADF = ADF_SUBAGENT["name"]
 _ADLS = ADLS_SUBAGENT["name"]
-_STTM = STTM_SUBAGENT["name"]
+_DATABRICKS = DATABRICKS_SUBAGENT["name"]
+_SUBAGENTS = [spec["name"] for spec in ALL_SUBAGENTS]
 
 
 # -- helpers ---------------------------------------------------------------------
 
 
+def _grant(
+    orchestrator: Iterable[str] = (), subagents: Mapping[str, Iterable[str]] | None = None
+) -> dict:
+    """A grant: the orchestrator's tools and, for each subagent named, its tools."""
+
+    return {
+        "orchestrator": {"tools": list(orchestrator)},
+        "subagents": {name: {"tools": list(tools)} for name, tools in (subagents or {}).items()},
+    }
+
+
+def _group(
+    name: str,
+    priority: int,
+    orchestrator: Iterable[str] = (),
+    subagents: Mapping[str, Iterable[str]] | None = None,
+    **fields: Any,
+) -> dict:
+    """A group: its name and priority, its grant, and any other field it sets."""
+
+    return {"display_name": name, "priority": priority, **_grant(orchestrator, subagents), **fields}
+
+
+def _global(*, off: Iterable[str] = (), blocked: Iterable[str] = ()) -> dict:
+    """``global``: every subagent on but those ``off``, and ``blocked`` taken from everyone."""
+
+    off = set(off)
+    return {
+        "subagents": {name: name not in off for name in _SUBAGENTS},
+        "blocked_tools": list(blocked),
+    }
+
+
+def _data(groups: dict | None = None, global_policy: dict | None = None) -> dict:
+    """A file's content; ``global`` turns every subagent on unless given."""
+
+    return {
+        "version": 2,
+        "global": _global() if global_policy is None else global_policy,
+        "groups": groups or {},
+    }
+
+
 def _policy(groups: dict | None = None, global_policy: dict | None = None) -> AccessPolicy:
-    data: dict = {"version": 1, "groups": groups or {}}
-    if global_policy is not None:
-        data["global"] = global_policy
-    return AccessPolicy.model_validate(data)
+    return AccessPolicy.model_validate(_data(groups, global_policy))
 
 
-def _invalid(data: dict, substring: str) -> None:
+def _invalid(data: dict, *substrings: str) -> None:
     try:
         AccessPolicy.model_validate(data)
     except ValidationError as exc:
-        assert substring in str(exc), f"expected {substring!r} in {exc}"
+        for substring in substrings:
+            assert substring in str(exc), f"expected {substring!r} in {exc}"
         return
-    raise AssertionError(f"expected a validation error containing {substring!r}")
+    raise AssertionError(f"expected a validation error containing {substrings!r}")
 
 
 def _config_error(fn: Callable[[], Any]) -> str:
@@ -164,7 +226,7 @@ def _caller(policy: AccessPolicy, *groups: str) -> Iterator[None]:
 
 
 @contextmanager
-def _logged(level: int = logging.WARNING) -> Iterator[list[str]]:
+def _logged(level: int = logging.WARNING, logger: logging.Logger = ac.logger) -> Iterator[list[str]]:
     messages: list[str] = []
 
     class _Sink(logging.Handler):
@@ -172,96 +234,149 @@ def _logged(level: int = logging.WARNING) -> Iterator[list[str]]:
             messages.append(record.getMessage())
 
     sink = _Sink(level=level)
-    ac.logger.addHandler(sink)
+    logger.addHandler(sink)
     try:
         yield messages
     finally:
-        ac.logger.removeHandler(sink)
+        logger.removeHandler(sink)
 
 
 # -- the file --------------------------------------------------------------------
 
 
-def test_the_file_needs_schema_version_1() -> None:
+def test_the_file_needs_schema_version_2() -> None:
     _invalid({"groups": {}}, "version")
-    _invalid({"version": 2, "groups": {}}, "version")
-    assert AccessPolicy.model_validate({"version": 1}).groups == {}
+    _invalid({"version": 1, "groups": {}}, "version 1 is no longer read")
+    _invalid({"version": 3}, "version")
+    empty = AccessPolicy.model_validate({"version": 2})
+    assert empty.groups == {} and empty.subagents_on == frozenset()
 
 
 def test_the_file_rejects_unknown_keys() -> None:
-    # A misspelt restriction must not be silently ignored.
-    _invalid({"version": 1, "group": {}}, "Extra inputs are not permitted")
-    _invalid({"version": 1, "groups": {_TEAM_A: {"blocked_tool": ["x"]}}}, "blocked_tool")
-    # Login is the frontend's decision; the backend file has no such field.
-    _invalid({"version": 1, "groups": {_TEAM_A: {"login_allowed": True}}}, "login_allowed")
-    _invalid({"version": 1, "global": {"search_index": "x"}}, "search_index")
-
-
-def test_the_file_rejects_empty_names() -> None:
-    _invalid({"version": 1, "global": {"blocked_tools": [" "]}}, "blocked_tools")
+    extra = "Extra inputs are not permitted"
+    # A misspelt grant must not be silently ignored.
+    _invalid({"version": 2, "group": {}}, "\ngroup\n", extra)
     _invalid(
-        {"version": 1, "groups": {_TEAM_A: {"starter_prompts": [{"label": "x", "message": ""}]}}},
+        _data({_TEAM_A: {**_group("TEAM-A", 100), "orchestrator": {"tool": []}}}),
+        "orchestrator.tool\n",
+        extra,
+    )
+    # Version 1's block lists are not read: a group grants instead.
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, blocked_tools=["ls"])}), "blocked_tools", extra)
+    _invalid({"version": 2, "global": {"blocked_subagents": [_ADF]}}, "blocked_subagents", extra)
+    # Login is the frontend's decision; the backend file has no such field.
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, login_allowed=True)}), "login_allowed", extra)
+    _invalid({"version": 2, "global": {"search_index": "x"}}, "search_index", extra)
+
+
+def test_the_file_rejects_empty_and_repeated_names() -> None:
+    _invalid({"version": 2, "global": {"blocked_tools": [" "]}}, "blocked_tools")
+    _invalid({"version": 2, "global": {"blocked_tools": ["ls", "ls"]}}, "lists 'ls' more than once")
+    _invalid(
+        _data({_TEAM_A: _group("TEAM-A", 100, ["read_file", "read_file"])}),
+        "lists 'read_file' more than once",
+    )
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, subagents={" ": []})}), "subagents")
+    _invalid(_data({_TEAM_A: _group(" ", 100)}), "display_name")
+    _invalid(
+        _data({_TEAM_A: _group("TEAM-A", 100, starter_prompts=[{"label": "x", "message": ""}])}),
         "message",
     )
 
 
+def test_a_group_has_a_display_name_and_a_priority() -> None:
+    _invalid(_data({_TEAM_A: {"priority": 100}}), "display_name")
+    _invalid(_data({_TEAM_A: {"display_name": "TEAM-A"}}), "priority")
+
+
 def test_groups_are_keyed_by_object_id_in_any_case() -> None:
-    policy = AccessPolicy.model_validate({"version": 1, "groups": {_TEAM_A.upper(): {}}})
+    policy = _policy({_TEAM_A.upper(): _group("TEAM-A", 100)})
     assert list(policy.groups) == [_TEAM_A]
-    _invalid({"version": 1, "groups": {"TEAM-A": {}}}, "is not an Entra group object id")
-    _invalid({"version": 1, "groups": {" ": {}}}, "is not an Entra group object id")
-    _invalid({"version": 1, "groups": {_TEAM_A.upper(): {}, _TEAM_A: {}}}, "listed more than once")
+    _invalid(_data({"TEAM-A": _group("TEAM-A", 100)}), "is not an Entra group object id")
+    _invalid(_data({" ": _group("TEAM-A", 100)}), "is not an Entra group object id")
+    _invalid(
+        _data({_TEAM_A.upper(): _group("TEAM-A", 100), _TEAM_A: _group("TEAM-B", 200)}),
+        "listed more than once",
+    )
 
 
 def test_a_display_name_names_one_group_and_is_not_an_id() -> None:
-    _invalid({"version": 1, "groups": {_TEAM_A: {"display_name": _TEAM_B}}}, "is an object id")
+    _invalid(_data({_TEAM_A: _group(_TEAM_B, 100)}), "is an object id")
     _invalid(
-        {
-            "version": 1,
-            "groups": {_TEAM_A: {"display_name": "TEAM-A"}, _TEAM_B: {"display_name": "team-a"}},
-        },
+        _data({_TEAM_A: _group("TEAM-A", 100), _TEAM_B: _group("team-a", 200)}),
         f"is used by groups {_TEAM_A} and {_TEAM_B}",
     )
 
 
-def test_groups_on_one_priority_must_agree_on_the_index_and_the_prompts() -> None:
+def test_each_group_has_a_priority_of_its_own() -> None:
     """Otherwise a caller in both would get whichever group happened to come first."""
 
     _invalid(
-        {
-            "version": 1,
-            "groups": {
-                _TEAM_A: {"priority": 100, "search_index": "index-a"},
-                _TEAM_B: {"priority": 100, "search_index": "index-b"},
-            },
-        },
-        "set different search_index at priority 100",
+        _data({_TEAM_A: _group("TEAM-A", 100), _TEAM_B: _group("TEAM-B", 100)}),
+        f"groups {_TEAM_A} and {_TEAM_B} share priority 100",
+    )
+
+
+def test_a_grant_never_names_task_or_the_orchestrator_as_a_subagent() -> None:
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, [TASK_TOOL_NAME])}), "never granted by name")
+    _invalid(
+        _data({_TEAM_A: _group("TEAM-A", 100, subagents={ORCHESTRATOR: []})}),
+        "subagents lists 'orchestrator', which is not a subagent",
+    )
+
+
+def test_ai_search_is_granted_only_with_an_index() -> None:
+    """Without an index there is nothing to search, in any agent."""
+
+    for grant in (_grant(["ai_search_tool"]), _grant(subagents={_ADF: ["ai_search_tool"]})):
+        group = {"display_name": "TEAM-A", "priority": 100, **grant}
+        _invalid(_data({_TEAM_A: group}), "grants ai_search_tool but sets no search_index")
+    _policy({_TEAM_A: _group("TEAM-A", 100, ["ai_search_tool"], search_index="index-a")})
+
+
+def test_the_file_has_no_fallback() -> None:
+    """A caller in none of the groups gets nothing; a file that still says otherwise is
+    refused, not read as if it granted them something."""
+
+    team_a = {_TEAM_A: _group("TEAM-A", 100, ["read_file"])}
+    for fallback in ({"same_as": _TEAM_A}, _grant(["read_file"]), {}):
+        _invalid({**_data(team_a), "fallback": fallback}, "fallback is no longer read")
+    assert list(_policy(team_a).grants()) == [f"groups.{_TEAM_A}"]
+
+
+def test_a_group_may_have_an_alias_of_its_own() -> None:
+    """A short name to know the group by; it names one group, as a display name does."""
+
+    policy = _policy({_TEAM_A: _group("TEAM-A", 200, alias=" A "), _TEAM_B: _group("TEAM-B", 100)})
+    assert policy.groups[_TEAM_A].alias == "A" and policy.groups[_TEAM_B].alias is None
+    assert (policy.label(_TEAM_A), policy.label(_TEAM_B)) == ("A", "TEAM-B")
+    # Its own display name is no clash.
+    _policy({_TEAM_A: _group("TEAM-A", 100, alias="team-a")})
+    _invalid(
+        _data(
+            {_TEAM_A: _group("TEAM-A", 200, alias="A"), _TEAM_B: _group("TEAM-B", 100, alias="a")}
+        ),
+        f"alias 'a' is used by groups {_TEAM_A} and {_TEAM_B}",
+    )
+    # Nor may it be another group's display name, or the other way round.
+    _invalid(
+        _data({_TEAM_A: _group("TEAM-A", 200), _TEAM_B: _group("TEAM-B", 100, alias="Team-A")}),
+        f"alias 'Team-A' is used by groups {_TEAM_A} and {_TEAM_B}",
     )
     _invalid(
-        {
-            "version": 1,
-            "groups": {
-                _TEAM_A: {"starter_prompts": [_PROMPT_A]},
-                _TEAM_B: {"starter_prompts": []},
-            },
-        },
-        "set different starter_prompts at priority 0",
+        _data({_TEAM_A: _group("TEAM-A", 200, alias="B"), _TEAM_B: _group("b", 100)}),
+        f"display_name 'b' is used by groups {_TEAM_A} and {_TEAM_B}",
     )
-    # The same value on one priority, or a different value on another, is fine.
-    _policy(
-        {
-            _TEAM_A: {"priority": 100, "search_index": "shared"},
-            _TEAM_B: {"priority": 100, "search_index": "shared"},
-            _TEAM_C: {"priority": 200, "search_index": "index-c"},
-        }
-    )
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, alias=_TEAM_B)}), "alias", "is an object id")
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, alias=" ")}), "alias")
+    _invalid(_data({_TEAM_A: _group("TEAM-A", 100, alias="x" * 41)}), "alias", "40 characters")
 
 
 # -- loading ---------------------------------------------------------------------
 
 
 def test_load_reads_the_file() -> None:
-    with _config_file({"version": 1, "groups": {_TEAM_A: {"search_index": "index-a"}}}) as path:
+    with _config_file(_data({_TEAM_A: _group("TEAM-A", 100, search_index="index-a")})) as path:
         assert load_access_policy(path).resolve([_TEAM_A]).search_index == "index-a"
 
 
@@ -278,7 +393,8 @@ def test_load_fails_when_the_file_is_missing_or_invalid() -> None:
     assert "Cannot load the access-control file" in _config_error(
         lambda: load_access_policy(missing)
     )
-    for content in ("{not json", {"version": 1, "groups": {_TEAM_A: {"blocked_tool": []}}}):
+    invalid = _data({_TEAM_A: _group("TEAM-A", 100, blocked_tools=[])})
+    for content in ("{not json", invalid, {"version": 1, "groups": {}}):
         with _config_file(content) as path:
             message = _config_error(lambda path=path: load_access_policy(path))
         assert "Cannot load the access-control file" in message, message
@@ -287,7 +403,7 @@ def test_load_fails_when_the_file_is_missing_or_invalid() -> None:
 def test_a_failed_load_is_not_cached() -> None:
     """Fixing a broken file needs no restart: the next caller loads it."""
 
-    with _config_file({"version": 1, "global": {"blocked_tools": ["ls"]}}) as path:
+    with _config_file(_data(global_policy=_global(blocked=["ls"]))) as path:
         with _configured_path(path + ".missing"):
             assert "Cannot load the access-control file" in _config_error(get_access_policy)
             os.environ["ACCESS_CONTROL_CONFIG_PATH"] = path
@@ -295,76 +411,133 @@ def test_a_failed_load_is_not_cached() -> None:
             assert get_access_policy().global_policy.blocked_tools == ("ls",)
 
 
-# -- a caller's groups -----------------------------------------------------------
+# -- a caller's grant ------------------------------------------------------------
 
 
-def test_every_matched_groups_blocks_add_to_the_global_ones() -> None:
-    """Deny wins: no group can grant back what another group or the global list blocks."""
+def test_the_top_group_decides_everything_and_the_others_add_nothing() -> None:
+    """Winner takes all: the grants are neither combined nor merged field by field."""
 
     policy = _policy(
         {
-            _TEAM_A: {"priority": 200, "display_name": "TEAM-A", "blocked_subagents": [_ADF]},
-            _TEAM_B: {"priority": 100, "blocked_tools": ["read_url"]},
-            _TEAM_C: {"priority": 300},
-        },
-        {"blocked_tools": ["ls"], "blocked_subagents": [_STTM]},
+            _TEAM_A: _group(
+                "TEAM-A",
+                200,
+                ["read_file"],
+                {_SERVICENOW: ["read_file"]},
+                search_index="index-a",
+                starter_prompts=[_PROMPT_A],
+            ),
+            _TEAM_B: _group(
+                "TEAM-B",
+                100,
+                ["read_file", "ai_search_tool", "read_url"],
+                {_SERVICENOW: ["read_file", "servicenow_list_tickets"], _ADF: ["find_pipelines"]},
+                search_index="index-b",
+                starter_prompts=[_PROMPT_B],
+            ),
+            _TEAM_C: _group("TEAM-C", 300, search_index="index-c"),
+        }
     )
-    access = policy.resolve([_TEAM_A.upper(), _TEAM_B, _TEAM_C, _STRANGER, "TEAM-A"])
-    assert access.blocked_tools == {"ls", "read_url"}
-    assert access.blocked_subagents == {_STTM, _ADF}
-    # Configured ids only (a display name is not one), highest priority first.
-    assert access.groups == (_TEAM_C, _TEAM_A, _TEAM_B)
-    # A caller in no configured group still gets both global lists.
-    assert policy.resolve([]).blocked_tools == {"ls"}
-    assert policy.resolve([]).blocked_subagents == {_STTM}
+    access = policy.resolve([_TEAM_B, _TEAM_A])
+    assert access.groups == (_TEAM_A, _TEAM_B) and access.decided_by == _TEAM_A
+    assert access.search_index == "index-a"
+    assert [prompt.label for prompt in access.starter_prompts] == ["A"]
+    assert access.subagents == {_SERVICENOW}
+    assert dict(access.tools) == {ORCHESTRATOR: {"read_file"}, _SERVICENOW: {"read_file"}}
+    assert access.tools_for(_ADF) == frozenset()
+    # A top group that grants nothing takes everything away, prompts included.
+    bare = policy.resolve([_TEAM_A, _TEAM_C])
+    assert bare.decided_by == _TEAM_C and bare.search_index == "index-c"
+    assert bare.subagents == frozenset() and dict(bare.tools) == {ORCHESTRATOR: set()}
+    assert bare.starter_prompts == ()
 
 
-def test_the_search_index_follows_priority_not_file_order() -> None:
+def test_priority_not_file_order_decides() -> None:
     policy = _policy(
         {
-            _TEAM_B: {"priority": 100, "search_index": "index-b"},
-            _TEAM_A: {"priority": 200, "search_index": "index-a"},
-            _TEAM_C: {"priority": 300, "blocked_tools": ["read_url"]},
+            _TEAM_B: _group("TEAM-B", 100, search_index="index-b"),
+            _TEAM_A: _group("TEAM-A", 200, search_index="index-a"),
         }
     )
     assert policy.resolve([_TEAM_B, _TEAM_A]).search_index == "index-a"
     assert policy.resolve([_TEAM_B]).search_index == "index-b"
-    # A group that sets no index does not decide, whatever its priority.
-    assert policy.resolve([_TEAM_C, _TEAM_B]).search_index == "index-b"
-    assert policy.resolve([_STRANGER]).search_index is None
+    # Configured ids only, in any case (a display name is not one).
+    assert policy.resolve([_TEAM_B.upper(), "TEAM-A", _STRANGER]).groups == (_TEAM_B,)
 
 
-def test_starter_prompts_follow_priority_and_an_empty_list_decides() -> None:
+def test_a_subagent_is_the_callers_only_while_global_turns_it_on() -> None:
+    group = _group(
+        "TEAM-A",
+        100,
+        subagents={_SERVICENOW: ["read_file"], _ADF: ["find_pipelines"], _ADLS: ["read_file"]},
+    )
+    # Off, or not listed at all.
+    for global_policy in (_global(off=[_ADF, _ADLS]), {"subagents": {_SERVICENOW: True}}):
+        access = _policy({_TEAM_A: group}, global_policy).resolve([_TEAM_A])
+        assert access.subagents == {_SERVICENOW}, global_policy
+        assert set(access.tools) == {ORCHESTRATOR, _SERVICENOW}, global_policy
+
+
+def test_a_globally_blocked_tool_is_taken_from_every_agent() -> None:
     policy = _policy(
         {
-            _TEAM_A: {"priority": 200, "starter_prompts": [_PROMPT_A]},
-            _TEAM_B: {"priority": 100, "starter_prompts": [_PROMPT_B]},
-            _TEAM_C: {"priority": 300, "starter_prompts": []},
+            _TEAM_A: _group(
+                "TEAM-A",
+                100,
+                ["read_file", "ai_search_tool"],
+                {_SERVICENOW: ["read_file", "ai_search_tool"], _ADF: ["ai_search_tool"]},
+                search_index="index-a",
+            )
+        },
+        _global(blocked=["ai_search_tool"]),
+    )
+    assert dict(policy.resolve([_TEAM_A]).tools) == {
+        ORCHESTRATOR: {"read_file"},
+        _SERVICENOW: {"read_file"},
+        _ADF: set(),
+    }
+
+
+def test_a_caller_in_no_configured_group_gets_nothing() -> None:
+    policy = _policy(
+        {
+            _TEAM_A: _group("TEAM-A", 200, ["ai_search_tool"], search_index="index-a", alias="A"),
+            _TEAM_B: _group(
+                "TEAM-B",
+                100,
+                ["read_file"],
+                {_SERVICENOW: ["read_file"]},
+                search_index="index-b",
+                starter_prompts=[_PROMPT_B],
+            ),
         }
     )
-    assert [p.label for p in policy.resolve([_TEAM_A, _TEAM_B]).starter_prompts] == ["A"]
-    # A higher-priority group that shows no prompts wins over the rest.
-    assert policy.resolve([_TEAM_A, _TEAM_C]).starter_prompts == ()
-    assert policy.resolve([_STRANGER]).starter_prompts == ()
+    # No group, a group the file does not configure, or a configured group's name or alias.
+    for callers in ([], [_STRANGER], ["TEAM-A"], ["A"]):
+        access = policy.resolve(callers)
+        assert access.groups == () and access.decided_by is None, callers
+        assert access.search_index is None and access.starter_prompts == (), callers
+        assert access.subagents == frozenset(), callers
+        assert dict(access.tools) == {ORCHESTRATOR: set()}, callers
 
 
 # -- the groups auth keeps -------------------------------------------------------
 
 
 def test_export_keeps_configured_ids_each_with_a_name() -> None:
-    policy = _policy({_TEAM_A: {"display_name": "TEAM-A"}, _TEAM_B: {}})
+    policy = _policy({_TEAM_A: _group("TEAM-A", 200), _TEAM_B: _group("TEAM-B", 100)})
     # The file's name, or Graph's when it has one; ids in lower case.
     assert policy.export_groups([_TEAM_A.upper(), _STRANGER]) == _exported(_TEAM_A, "TEAM-A")
     assert policy.export_groups([_TEAM_A], {_TEAM_A.upper(): "Team A (renamed)"}) == _exported(
         _TEAM_A, "Team A (renamed)"
     )
-    assert policy.export_groups([_TEAM_B]) == (_TEAM_B,)
+    assert policy.export_groups([_TEAM_B]) == _exported(_TEAM_B, "TEAM-B")
 
 
 def test_a_group_named_after_a_configured_group_or_its_id_gets_nothing() -> None:
     """Anyone can create a group: only the configured object id matches."""
 
-    policy = _policy({_TEAM_A: {"display_name": "TEAM-A", "search_index": "index-a"}})
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, search_index="index-a")})
     impostors = {_STRANGER: "TEAM-A", _TEAM_C: _TEAM_A, _TEAM_B: _TEAM_A.upper()}
     assert policy.export_groups(list(impostors), impostors) == ()
     assert policy.resolve(["TEAM-A"]).groups == ()
@@ -375,8 +548,8 @@ def test_a_guid_shaped_name_is_replaced_by_the_files_name() -> None:
 
     policy = _policy(
         {
-            _TEAM_A: {"priority": 100, "display_name": "TEAM-A", "search_index": "index-a"},
-            _TEAM_B: {"priority": 200, "display_name": "TEAM-B", "search_index": "index-b"},
+            _TEAM_A: _group("TEAM-A", 100, search_index="index-a"),
+            _TEAM_B: _group("TEAM-B", 200, search_index="index-b"),
         }
     )
     exported = policy.export_groups([_TEAM_A], {_TEAM_A: _TEAM_B})
@@ -384,17 +557,20 @@ def test_a_guid_shaped_name_is_replaced_by_the_files_name() -> None:
     assert policy.resolve(exported).search_index == "index-a"
 
 
-def test_dev_groups_take_object_ids_or_configured_display_names() -> None:
-    policy = _policy({_TEAM_A: {"display_name": "TEAM-A"}, _TEAM_B: {"display_name": "TEAM-B"}})
+def test_dev_groups_take_object_ids_or_configured_display_names_or_aliases() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 200), _TEAM_B: _group("TEAM-B", 100, alias="B")})
     assert policy.dev_groups(["team-a", "UNKNOWN"]) == _exported(_TEAM_A, "TEAM-A")
     assert policy.dev_groups([_TEAM_B.upper()]) == _exported(_TEAM_B, "TEAM-B")
+    # The export carries the display name, as Graph would give it, not the alias.
+    assert policy.dev_groups(["b"]) == _exported(_TEAM_B, "TEAM-B")
 
 
 # -- the readers outside the agent: ai_search_tool and /starter-prompts -----------
 
 
-def _search_calls(policy: AccessPolicy, *caller_groups: str) -> list[dict]:
-    """The Azure Search calls ai_search_tool makes for a caller in ``caller_groups``."""
+def _searched(policy: AccessPolicy, *caller_groups: str) -> tuple[Any, list[dict]]:
+    """What ai_search_tool returns for a caller in ``caller_groups``, and the Azure
+    Search calls it makes."""
 
     calls: list[dict] = []
 
@@ -407,45 +583,55 @@ def _search_calls(policy: AccessPolicy, *caller_groups: str) -> list[dict]:
         ac.get_access_policy,
         ais.groups_from_config,
         ais._run_search,
-        settings.azure_ai_search_default_index,
         settings.ai_search_index_semantic_config_mapping,
         settings.ai_search_semantic_configuration,
     )
     ac.get_access_policy = lambda: policy
     ais.groups_from_config = lambda: caller_groups
     ais._run_search = fake_run_search
-    settings.azure_ai_search_default_index = "default-index"
     settings.ai_search_index_semantic_config_mapping = {"index-a": "semantic-a"}
     settings.ai_search_semantic_configuration = "semantic-default"
     try:
-        asyncio.run(ais.ai_search_tool.coroutine(query="vpn"))
+        result = asyncio.run(ais.ai_search_tool.coroutine(query="vpn"))
     finally:
         (
             ac.get_access_policy,
             ais.groups_from_config,
             ais._run_search,
-            settings.azure_ai_search_default_index,
             settings.ai_search_index_semantic_config_mapping,
             settings.ai_search_semantic_configuration,
         ) = saved
-    return calls
+    return result, calls
 
 
-def test_ai_search_keeps_each_group_on_its_own_index() -> None:
+def test_ai_search_searches_the_index_of_the_callers_grant() -> None:
     policy = _policy(
         {
-            _TEAM_A: {"priority": 200, "search_index": "index-a"},
-            _TEAM_B: {"priority": 100, "search_index": "index-b"},
-        }
+            _TEAM_A: _group("TEAM-A", 200, ["ai_search_tool"], search_index="index-a"),
+            _TEAM_B: _group("TEAM-B", 100, ["ai_search_tool"], search_index="index-b"),
+        },
     )
-    assert _search_calls(policy, _TEAM_A) == [
+    assert _searched(policy, _TEAM_A)[1] == [
         {"index": "index-a", "semantic_configuration": "semantic-a"}
     ]
-    assert _search_calls(policy, _TEAM_B) == [
+    assert _searched(policy, _TEAM_B)[1] == [
         {"index": "index-b", "semantic_configuration": "semantic-default"}
     ]
-    assert _search_calls(policy, _TEAM_A, _TEAM_B)[0]["index"] == "index-a"
-    assert _search_calls(policy)[0]["index"] == "default-index"
+    assert _searched(policy, _TEAM_A, _TEAM_B)[1][0]["index"] == "index-a"
+
+
+def test_ai_search_searches_nothing_for_a_grant_with_no_index() -> None:
+    """There is no default index: a caller whose grant names none was not granted
+    search, and a caller in no group has no grant."""
+
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, search_index="index-a"), _TEAM_B: _group("TEAM-B", 200)}
+    )
+    for groups in ((), (_STRANGER,), (_TEAM_B, _TEAM_A)):
+        with _logged(logger=ais.logger) as warnings:
+            result, calls = _searched(policy, *groups)
+        assert result == ("Knowledge base search is not available.", []), groups
+        assert calls == [] and len(warnings) == 1, (groups, warnings)
 
 
 def _starter_prompts(policy: AccessPolicy, *caller_groups: str) -> list[dict]:
@@ -457,16 +643,15 @@ def _starter_prompts(policy: AccessPolicy, *caller_groups: str) -> list[dict]:
     return [prompt.model_dump() for prompt in response.prompts]
 
 
-def test_the_starter_prompts_route_returns_the_top_groups_prompts() -> None:
-    policy = _policy(
-        {
-            _TEAM_A: {"priority": 200, "starter_prompts": [_PROMPT_A]},
-            _TEAM_B: {"priority": 100, "starter_prompts": [_PROMPT_B]},
-        }
-    )
+def test_the_starter_prompts_route_returns_the_prompts_of_the_callers_grant() -> None:
+    groups = {
+        _TEAM_A: _group("TEAM-A", 200, starter_prompts=[_PROMPT_A]),
+        _TEAM_B: _group("TEAM-B", 100, starter_prompts=[_PROMPT_B]),
+    }
+    policy = _policy(groups)
     assert _starter_prompts(policy, _TEAM_B, _TEAM_A) == [_PROMPT_A]
     assert _starter_prompts(policy, _TEAM_B) == [_PROMPT_B]
-    assert _starter_prompts(policy) == []
+    assert _starter_prompts(policy) == [] and _starter_prompts(policy, _STRANGER) == []
 
 
 # -- stand-ins for the middleware --------------------------------------------------
@@ -540,8 +725,10 @@ def _model_request(roster: list[dict] = _ROSTER) -> _ModelRequest:
     return _ModelRequest(tools=[_ls, _grep, _read_file, _search, _task_tool(roster)])
 
 
-def _offered(request: _ModelRequest, roster: list[dict] = _ROSTER) -> _ModelRequest:
-    """The request AccessControlMiddleware passes on to the model."""
+def _offered(
+    request: _ModelRequest, roster: list[dict] = _ROSTER, agent: str = ORCHESTRATOR
+) -> _ModelRequest:
+    """The request ``agent``'s AccessControlMiddleware passes on to the model."""
 
     seen: dict[str, _ModelRequest] = {}
 
@@ -549,7 +736,7 @@ def _offered(request: _ModelRequest, roster: list[dict] = _ROSTER) -> _ModelRequ
         seen["request"] = forwarded
         return "answered"
 
-    middleware = AccessControlMiddleware(task_subagents=roster)
+    middleware = AccessControlMiddleware(agent, task_subagents=roster)
     assert middleware.wrap_model_call(request, handler) == "answered"
     return seen["request"]
 
@@ -575,16 +762,20 @@ def _delegation(subagent_type: str, call_id: str = "call_1") -> _ToolCallRequest
     return _call(TASK_TOOL_NAME, call_id, description="Do the work", subagent_type=subagent_type)
 
 
-def _run(request: _ToolCallRequest, roster: list[dict] = _ROSTER) -> Any:
-    middleware = AccessControlMiddleware(task_subagents=roster)
+def _run(
+    request: _ToolCallRequest, roster: list[dict] = _ROSTER, agent: str = ORCHESTRATOR
+) -> Any:
+    middleware = AccessControlMiddleware(agent, task_subagents=roster)
     return middleware.wrap_tool_call(request, lambda _request: "ran")
 
 
-def _arun(request: _ToolCallRequest, roster: list[dict] = _ROSTER) -> Any:
+def _arun(
+    request: _ToolCallRequest, roster: list[dict] = _ROSTER, agent: str = ORCHESTRATOR
+) -> Any:
     async def handler(_request: _ToolCallRequest) -> str:
         return "ran"
 
-    middleware = AccessControlMiddleware(task_subagents=roster)
+    middleware = AccessControlMiddleware(agent, task_subagents=roster)
     return asyncio.run(middleware.awrap_tool_call(request, handler))
 
 
@@ -598,125 +789,146 @@ def _assert_refused(result: Any, content: str, call_id: str = "call_1") -> None:
 # -- what the model is offered --------------------------------------------------
 
 
-def test_global_blocked_tools_are_hidden_from_every_caller() -> None:
-    policy = _policy({_TEAM_A: {}}, {"blocked_tools": ["ls", "grep"]})
-    for groups in ((), (_STRANGER,), (_TEAM_A,)):
-        with _caller(policy, *groups):
-            names = _names(_offered(_model_request()))
-        assert names == ["read_file", "ai_search_tool", TASK_TOOL_NAME], (groups, names)
-
-
-def test_global_blocked_subagents_are_hidden_from_every_caller() -> None:
-    policy = _policy({_TEAM_A: {}}, {"blocked_subagents": [_ADF]})
-    for groups in ((), (_STRANGER,), (_TEAM_A,)):
-        with _caller(policy, *groups):
-            listing = _task_description(_offered(_model_request()))
-        assert f"- {_ADF}:" not in listing and f"- {_SERVICENOW}:" in listing, groups
-
-
-def test_a_groups_blocked_tools_are_hidden_only_from_its_members() -> None:
-    policy = _policy({_TEAM_A: {"blocked_tools": ["ai_search_tool"]}, _TEAM_B: {}})
-    with _caller(policy, _TEAM_A):
-        assert "ai_search_tool" not in _names(_offered(_model_request()))
-    with _caller(policy, _TEAM_B):
-        assert "ai_search_tool" in _names(_offered(_model_request()))
-
-
-def test_every_matched_groups_blocks_apply_whatever_their_priority() -> None:
-    """Deny wins: a higher-priority group that blocks nothing lifts nothing."""
-
+def test_each_agent_is_offered_only_the_tools_granted_to_it() -> None:
     policy = _policy(
         {
-            _TEAM_A: {"priority": 300, "blocked_tools": ["read_file"]},
-            _TEAM_B: {"priority": 100, "blocked_tools": ["ai_search_tool"]},
-            _STRANGER: {"priority": 900},
-        },
-        {"blocked_tools": ["ls"], "blocked_subagents": [_ADF]},
+            _TEAM_A: _group(
+                "TEAM-A",
+                100,
+                ["read_file", "ai_search_tool"],
+                {_SERVICENOW: ["ls", "read_file"], _ADF: []},
+                search_index="index-a",
+            )
+        }
     )
-    with _caller(policy, _TEAM_A, _TEAM_B, _STRANGER):
-        request = _offered(_model_request())
-    assert _names(request) == ["grep", TASK_TOOL_NAME]
-    assert f"- {_ADF}:" not in _task_description(request)
+    expected = {
+        ORCHESTRATOR: ["read_file", "ai_search_tool", TASK_TOOL_NAME],
+        _SERVICENOW: ["ls", "read_file"],
+        _ADF: [],  # granted, with no tools
+        _ADLS: [],  # not granted
+        "made-up-agent": [],  # an agent the file does not name
+    }
+    with _caller(policy, _TEAM_A):
+        offered = {agent: _names(_offered(_model_request(), agent=agent)) for agent in expected}
+    assert offered == expected
 
 
-def test_an_unrestricted_caller_gets_the_request_unchanged() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADF]}, _TEAM_B: {}})
-    with _caller(policy, _TEAM_B):
-        original = _model_request()
-        assert _offered(original) is original
+def test_the_top_groups_grant_is_the_whole_grant_in_every_agent() -> None:
+    """A tool the top group does not grant is gone from every agent, whatever the others grant."""
+
+    everything = ["ls", "grep", "read_file", "ai_search_tool"]
+    policy = _policy(
+        {
+            _TEAM_A: _group("TEAM-A", 200, ["read_file"], {_SERVICENOW: ["read_file"]}),
+            _TEAM_B: _group(
+                "TEAM-B",
+                100,
+                everything,
+                {_SERVICENOW: everything, _ADF: everything},
+                search_index="index-b",
+            ),
+        }
+    )
+    with _caller(policy, _TEAM_B, _TEAM_A):
+        orchestrator = _offered(_model_request())
+        servicenow = _offered(_model_request(), agent=_SERVICENOW)
+        adf = _offered(_model_request(), agent=_ADF)
+    assert _names(orchestrator) == ["read_file", TASK_TOOL_NAME]
+    assert _task_description(orchestrator) == _task_tool([SERVICENOW_SUBAGENT]).description
+    assert _names(servicenow) == ["read_file"] and _names(adf) == []
 
 
-def test_outside_a_run_the_global_lists_still_apply() -> None:
+def test_a_globally_blocked_tool_is_offered_in_no_agent_whatever_the_grant() -> None:
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, ["ls", "read_file"], {_SERVICENOW: ["ls", "read_file"]})},
+        _global(blocked=["ls"]),
+    )
+    with _caller(policy, _TEAM_A):
+        assert _names(_offered(_model_request())) == ["read_file", TASK_TOOL_NAME]
+        assert _names(_offered(_model_request(), agent=_SERVICENOW)) == ["read_file"]
+
+
+def test_outside_a_run_nothing_is_offered() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["ls", "read_file"], {_SERVICENOW: []})})
     saved = ac.get_access_policy
-    ac.get_access_policy = lambda: _policy({}, {"blocked_tools": ["ls"]})
+    ac.get_access_policy = lambda: policy
     try:
         names = _names(_offered(_model_request()))  # the real groups_from_config: ()
     finally:
         ac.get_access_policy = saved
-    assert "ls" not in names and "grep" in names
+    assert names == []
 
 
-def test_a_blocked_subagents_line_is_cut_from_the_task_description() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADF]}})
+def test_a_subagent_the_caller_lacks_has_its_line_cut_from_task() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: []})})
     with _caller(policy, _TEAM_A):
         request = _offered(_model_request())
     # Exactly what deepagents would have written without adf-agent.
-    expected = _task_tool([SERVICENOW_SUBAGENT]).description
-    assert _task_description(request) == expected
-    assert _names(request)[-1] == TASK_TOOL_NAME
+    assert _task_description(request) == _task_tool([SERVICENOW_SUBAGENT]).description
+    assert _names(request) == [TASK_TOOL_NAME]
 
 
 def test_the_first_listed_subagent_can_be_cut_too() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_SERVICENOW]}})
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, subagents={_ADF: []})})
     with _caller(policy, _TEAM_A):
         request = _offered(_model_request())
     assert _task_description(request) == _task_tool([ADF_SUBAGENT]).description
 
 
-def test_task_is_unchanged_when_no_listed_subagent_is_blocked() -> None:
-    """A blocked subagent this deployment does not register costs nothing."""
+def test_a_subagent_global_turns_off_is_cut_though_granted() -> None:
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: [], _ADF: []})},
+        _global(off=[_ADF]),
+    )
+    with _caller(policy, _TEAM_A):
+        request = _offered(_model_request())
+    assert _task_description(request) == _task_tool([SERVICENOW_SUBAGENT]).description
 
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADLS]}})
+
+def test_task_is_unchanged_when_the_caller_has_every_listed_subagent() -> None:
+    """A granted subagent this deployment does not register costs nothing."""
+
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: [], _ADF: [], _ADLS: []})}
+    )
     with _caller(policy, _TEAM_A):
         original = _model_request()
         (task,) = [tool for tool in original.tools if tool.name == TASK_TOOL_NAME]
-        assert task in _offered(original).tools
+        assert _offered(original).tools == [task]
 
 
-def test_task_is_hidden_when_no_subagent_remains() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_SERVICENOW, _ADF]}})
-    with _caller(policy, _TEAM_A):
-        assert TASK_TOOL_NAME not in _names(_offered(_model_request()))
+def test_task_is_hidden_when_the_caller_has_no_subagent() -> None:
+    for policy in (
+        _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"])}),
+        _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], {_ADF: []})}, _global(off=[_ADF])),
+    ):
+        with _caller(policy, _TEAM_A), _logged(logging.ERROR) as errors:
+            assert _names(_offered(_model_request())) == ["read_file"]
+        assert errors == []
 
 
-def test_task_is_hidden_when_it_is_a_blocked_tool() -> None:
-    policy = _policy({}, {"blocked_tools": [TASK_TOOL_NAME]})
-    with _caller(policy):
-        assert TASK_TOOL_NAME not in _names(_offered(_model_request()))
-
-
-def test_task_is_hidden_when_its_description_does_not_list_a_blocked_subagent() -> None:
+def test_task_is_hidden_when_its_description_does_not_list_a_subagent_the_caller_lacks() -> None:
     """Fail closed: a subagent that cannot be cut from the listing is not offered."""
 
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADF]}})
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], {_SERVICENOW: []})})
     request = _model_request()
     request.tools[-1] = request.tools[-1].model_copy(update={"description": "Delegate work."})
     with _caller(policy, _TEAM_A), _logged(logging.ERROR) as errors:
         names = _names(_offered(request))
-    assert TASK_TOOL_NAME not in names and "read_file" in names
-    assert len(errors) == 1 and "adf-agent" in errors[0], errors
+    assert names == ["read_file"]
+    assert len(errors) == 1 and _ADF in errors[0], errors
 
 
-def test_task_offered_without_a_roster_is_hidden_from_a_restricted_caller() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADF]}})
+def test_task_offered_without_a_roster_is_hidden() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], {_SERVICENOW: []})})
     with _caller(policy, _TEAM_A), _logged(logging.ERROR) as errors:
         names = _names(_offered(_model_request(), roster=[]))
-    assert TASK_TOOL_NAME not in names
+    assert names == ["read_file"]
     assert len(errors) == 1, errors
 
 
 def test_tools_given_as_dicts_are_filtered_too() -> None:
-    policy = _policy({}, {"blocked_tools": ["ls"]})
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["grep", "read_file"])})
     request = _ModelRequest(
         tools=[
             {"type": "function", "function": {"name": "ls", "description": "List."}},
@@ -724,7 +936,7 @@ def test_tools_given_as_dicts_are_filtered_too() -> None:
             _read_file,
         ]
     )
-    with _caller(policy):
+    with _caller(policy, _TEAM_A):
         tools = _offered(request).tools
     assert tools == request.tools[1:]
 
@@ -732,22 +944,43 @@ def test_tools_given_as_dicts_are_filtered_too() -> None:
 # -- what runs ------------------------------------------------------------------
 
 
-def test_a_call_to_a_blocked_tool_is_refused_and_never_runs() -> None:
-    policy = _policy({_TEAM_A: {"blocked_tools": ["ai_search_tool"]}}, {"blocked_tools": ["ls"]})
+def test_a_call_to_a_tool_not_granted_in_that_agent_is_refused_and_never_runs() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], {_SERVICENOW: ["ls"]})})
     with _caller(policy, _TEAM_A), _logged() as warnings:
         for run in (_run, _arun):
-            _assert_refused(run(_call("ls")), "Error: ls is not a valid tool.")
+            _assert_refused(run(_call("ls", path="/")), "Error: ls is not a valid tool.")
+            assert run(_call("read_file", file_path="/a.md")) == "ran"
+            assert run(_call("ls", path="/"), agent=_SERVICENOW) == "ran"
             _assert_refused(
-                run(_call("ai_search_tool", "call_2", query="x")),
-                "Error: ai_search_tool is not a valid tool.",
+                run(_call("read_file", "call_2", file_path="/a.md"), agent=_SERVICENOW),
+                "Error: read_file is not a valid tool.",
                 "call_2",
             )
+    refused = [
+        (
+            "Refused a call to ls in orchestrator, which the access-control policy does not "
+            "grant this caller."
+        ),
+        (
+            f"Refused a call to read_file in {_SERVICENOW}, which the access-control policy "
+            "does not grant this caller."
+        ),
+    ]
+    assert warnings == refused * 2, warnings
+
+
+def test_a_call_to_a_globally_blocked_tool_is_refused_though_granted() -> None:
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, ["ls", "read_file"])}, _global(blocked=["ls"])
+    )
+    with _caller(policy, _TEAM_A):
+        for run in (_run, _arun):
+            _assert_refused(run(_call("ls", path="/")), "Error: ls is not a valid tool.")
             assert run(_call("read_file", file_path="/a.md")) == "ran"
-    assert len(warnings) == 4 and all("access-control policy" in m for m in warnings), warnings
 
 
-def test_a_task_call_to_a_blocked_subagent_is_refused_and_never_runs() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADF]}})
+def test_a_task_call_to_a_subagent_the_caller_lacks_is_refused_and_never_runs() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: []})})
     refusal = (
         "We cannot invoke subagent adf-agent because it does not exist, the only "
         f"allowed types are `{_SERVICENOW}`"
@@ -757,33 +990,40 @@ def test_a_task_call_to_a_blocked_subagent_is_refused_and_never_runs() -> None:
             _assert_refused(run(_delegation(_ADF)), refusal)
             assert run(_delegation(_SERVICENOW)) == "ran"
     warning = (
-        "Refused task delegation to adf-agent, which the access-control policy "
-        "blocks for this caller."
+        "Refused task delegation to adf-agent, which the access-control policy does not "
+        "grant this caller."
     )
     assert warnings == [warning, warning], warnings
 
 
-def test_the_same_calls_run_for_an_unrestricted_caller() -> None:
-    policy = _policy({_TEAM_A: {"blocked_tools": ["ls"], "blocked_subagents": [_ADF]}})
+def test_the_same_calls_run_for_a_caller_granted_them() -> None:
+    policy = _policy(
+        {
+            _TEAM_A: _group("TEAM-A", 200, ["read_file"], {_SERVICENOW: []}),
+            _TEAM_B: _group("TEAM-B", 100, ["ls"], {_ADF: []}),
+        }
+    )
     with _caller(policy, _TEAM_B):
         for run in (_run, _arun):
             assert run(_call("ls", path="/")) == "ran"
             assert run(_delegation(_ADF)) == "ran"
-            # An unknown name gets the stock handling, as before.
-            assert run(_call("made_up")) == "ran"
 
 
 def test_an_unknown_tool_is_refused_without_listing_the_registered_tools() -> None:
-    """The stock error lists every registered tool, blocked ones included."""
+    """The stock error lists every registered tool, those not granted included."""
 
-    policy = _policy({}, {"blocked_tools": ["ls"]})
-    with _caller(policy):
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], {_SERVICENOW: ["ls"]})})
+    with _caller(policy, _TEAM_A), _logged() as warnings:
         for run in (_run, _arun):
-            _assert_refused(run(_call("made_up")), "Error: made_up is not a valid tool.")
+            for agent in (ORCHESTRATOR, _SERVICENOW):
+                _assert_refused(
+                    run(_call("made_up"), agent=agent), "Error: made_up is not a valid tool."
+                )
+    assert warnings == []
 
 
 def test_an_unknown_subagent_type_lists_only_the_allowed_types() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADF]}})
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: []})})
     with _caller(policy, _TEAM_A), _logged() as warnings:
         _assert_refused(
             _run(_delegation("made-up-agent")),
@@ -793,106 +1033,291 @@ def test_an_unknown_subagent_type_lists_only_the_allowed_types() -> None:
     assert warnings == []
 
 
-def test_a_task_call_is_refused_when_no_subagent_remains() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_SERVICENOW, _ADF]}})
+def test_a_task_call_is_refused_when_the_caller_has_no_subagent() -> None:
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"])})
     with _caller(policy, _TEAM_A):
         _assert_refused(_run(_delegation(_SERVICENOW)), "Error: task is not a valid tool.")
 
 
-def test_a_blocked_subagent_this_deployment_lacks_is_refused_as_unknown() -> None:
-    policy = _policy({_TEAM_A: {"blocked_subagents": [_ADLS]}})
-    with _caller(policy, _TEAM_A):
+def test_a_granted_subagent_this_deployment_lacks_is_refused_as_unknown() -> None:
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: [], _ADF: [], _ADLS: []})}
+    )
+    with _caller(policy, _TEAM_A), _logged() as warnings:
         _assert_refused(
             _run(_delegation(_ADLS)),
             "We cannot invoke subagent adls-agent because it does not exist, the only "
             f"allowed types are `{_SERVICENOW}`, `{_ADF}`",
         )
+    assert warnings == []
 
 
 # -- the startup check ----------------------------------------------------------
 
 
-def _known() -> tuple[set[str], set[str]]:
-    return agent_mod._capability_names()
+def _catalog() -> dict[str, frozenset[str]]:
+    return {agent: frozenset(entry.tools) for agent, entry in access_catalog().items()}
 
 
 def _check(policy: AccessPolicy) -> None:
-    tools, subagents = _known()
-    check_blocked_names(policy, tools=tools, subagents=subagents)
+    check_policy_names(policy, _catalog())
 
 
 def _rejected(policy: AccessPolicy) -> str:
     return _config_error(lambda: _check(policy))
 
 
-def test_the_catalog_has_every_tool_and_subagent_the_backend_can_expose() -> None:
-    tools, subagents = _known()
-    assert subagents == {_SERVICENOW, _ADF, _ADLS, _STTM}
-    assert {"ls", "grep", "read_file", "task", "ai_search_tool", "read_url"} <= tools
-    assert {"servicenow_search_knowledge", "find_pipelines", "check_file_arrival"} <= tools
-    assert "sttm_start_session" in tools
+def test_the_catalog_lists_every_agent_and_what_each_can_be_given() -> None:
+    catalog = access_catalog()
+    assert list(catalog) == [ORCHESTRATOR, *_SUBAGENTS]
+    assert _SUBAGENTS == [_SERVICENOW, _ADF, _ADLS, _DATABRICKS]
+    tools = {agent: set(entry.tools) for agent, entry in catalog.items()}
+    assert {"read_file", "ai_search_tool", "read_url"} <= tools[ORCHESTRATOR]
+    assert TASK_TOOL_NAME not in tools[ORCHESTRATOR]
+    assert {"servicenow_list_tickets", "servicenow_search_knowledge"} <= tools[_SERVICENOW]
+    assert {"find_pipelines", "manage_trigger_states", "rerun_failed_pipeline"} <= tools[_ADF]
+    assert "check_file_arrival" in tools[_ADLS]
+    assert {"search_tables", "run_sql", "find_failed_runs"} <= tools[_DATABRICKS]
+    for agent, entry in catalog.items():
+        assert set(FILE_TOOLS) <= tools[agent], agent
+        assert entry.description, agent
+        for name, summary in entry.tools.items():
+            assert summary and "\n" not in summary, (agent, name, summary)
 
 
-def test_a_blocked_tool_the_backend_does_not_have_is_rejected() -> None:
-    message = _rejected(_policy({_TEAM_A: {"blocked_tools": ["read_url_tool"]}}))
-    assert f"groups.{_TEAM_A}.blocked_tools: 'read_url_tool'" in message
-    assert "read_url" in message  # the known names are listed
+def test_the_catalogs_file_tools_are_deepagents_file_tools() -> None:
+    """A file tool deepagents adds would be offered to no one until the catalog lists it."""
+
+    assert set(FILE_TOOLS) == set(get_args(FsToolName)) - {"execute"}
 
 
-def test_a_blocked_subagent_the_backend_does_not_have_is_rejected() -> None:
-    message = _rejected(_policy({}, {"blocked_subagents": ["adf"]}))
-    assert "global.blocked_subagents: 'adf'" in message
+def test_a_tool_granted_to_an_agent_that_lacks_it_is_rejected() -> None:
+    message = _rejected(
+        _policy({_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: ["find_pipelines"]})})
+    )
+    assert (
+        f"groups.{_TEAM_A}.subagents.{_SERVICENOW}.tools: 'find_pipelines' is not a tool of "
+        f"{_SERVICENOW}"
+    ) in message
+    assert "`make access-editor` lists every agent's tools" in message
 
 
-def test_a_tool_name_is_not_a_subagent_name() -> None:
-    message = _rejected(_policy({_TEAM_A: {"blocked_subagents": ["ai_search_tool"]}}))
-    assert "'ai_search_tool'" in message
+def test_an_orchestrator_tool_the_backend_lacks_is_rejected() -> None:
+    # A subagent's tool is not the orchestrator's either.
+    for name in ("read_url_tool", "find_pipelines"):
+        message = _rejected(_policy({_TEAM_A: _group("TEAM-A", 100, [name])}))
+        assert f"groups.{_TEAM_A}.orchestrator.tools: {name!r} is not a tool of orchestrator" in (
+            message
+        )
 
 
-def test_names_of_subagents_this_deployment_does_not_register_are_accepted() -> None:
-    """One file serves every deployment, whichever subagents it configures."""
+def test_a_subagent_the_backend_lacks_is_rejected() -> None:
+    message = _rejected(_policy({_TEAM_A: _group("TEAM-A", 100, subagents={"adf": []})}))
+    assert f"groups.{_TEAM_A}.subagents: 'adf' is not a subagent" in message
+    assert f"Subagents: {', '.join(sorted(_SUBAGENTS))}." in message
+    message = _rejected(_policy(global_policy={"subagents": {"adf": True}}))
+    assert "global.subagents: 'adf' is not a subagent" in message
 
-    _check(_policy({_TEAM_A: {"blocked_subagents": [_ADF, _ADLS], "blocked_tools": ["execute"]}}))
+
+def test_a_blocked_tool_the_backend_lacks_is_rejected() -> None:
+    message = _rejected(_policy(global_policy=_global(blocked=["lss"])))
+    assert "global.blocked_tools: 'lss' is not a tool" in message
+    # Any agent's tool can be blocked for everyone.
+    _check(_policy(global_policy=_global(blocked=["run_sql", "read_url", "ls"])))
 
 
-def test_the_shipped_files_load_and_block_only_names_the_backend_has() -> None:
-    """The example, and the real policy where present (the public mirror has none)."""
+def test_every_problem_is_listed_at_once() -> None:
+    message = _rejected(
+        _policy(
+            {_TEAM_A: _group("TEAM-A", 100, ["lss"], {"adf": []})},
+            _global(blocked=["grepp"]),
+        )
+    )
+    for problem in ("'grepp' is not a tool", "'lss' is not a tool", "'adf' is not a subagent"):
+        assert problem in message, (problem, message)
 
-    for name in ("access-control.example.json", "access-control.json"):
+
+def test_the_problems_come_one_by_one_for_the_editor() -> None:
+    """``make access-editor`` shows each problem on its own; startup joins them."""
+
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, ["lss"], {"adf": []})},
+        _global(blocked=["grepp"]),
+    )
+    assert policy_name_problems(policy, _catalog()) == [
+        "global.blocked_tools: 'grepp' is not a tool",
+        f"groups.{_TEAM_A}.orchestrator.tools: 'lss' is not a tool of orchestrator",
+        f"groups.{_TEAM_A}.subagents: 'adf' is not a subagent",
+    ]
+    assert policy_name_problems(_policy(global_policy=_global()), _catalog()) == []
+
+
+def test_subagents_this_deployment_does_not_register_can_be_granted() -> None:
+    """Each environment's file may grant a subagent another environment leaves out."""
+
+    _check(
+        _policy(
+            {
+                _TEAM_A: _group(
+                    "TEAM-A",
+                    100,
+                    subagents={_ADLS: ["check_file_arrival"], _DATABRICKS: ["run_sql"]},
+                )
+            }
+        )
+    )
+
+
+def _shipped() -> Iterator[tuple[str, AccessPolicy]]:
+    """The example, each environment's file where present (the public mirror has only
+    the example), and the file the tests run with."""
+
+    for name in ("access-control.example.json", "access-control.dev.json", "access-control.stage.json"):
         path = _REPO_ROOT / "config" / name
         if not path.exists():
             print(f"     (skipped: no config/{name})")
             continue
-        policy = load_access_policy(str(path))
-        assert policy.groups and all(group.display_name for group in policy.groups.values())
+        yield f"config/{name}", load_access_policy(str(path))
+    yield _TEST_FILE.name, load_access_policy(str(_TEST_FILE))
+
+
+def test_the_shipped_files_load_and_name_only_what_the_backend_has() -> None:
+    for name, policy in _shipped():
         _check(policy)
+        assert set(policy.global_policy.subagents) == set(_SUBAGENTS), name
+        assert policy.groups, name
 
 
-def test_the_shipped_files_block_every_file_tool_but_read_file() -> None:
-    """read_file opens the skills and the history offloads; the other file tools
-    are blocked for everyone. ``execute`` exists only with a sandbox backend."""
+def test_the_shipped_files_keep_the_shared_context_from_being_deleted() -> None:
+    """The file tools write only to the shared context (/context/); delete stays
+    blocked for everyone, so a file an agent wrote is never lost."""
 
-    file_tools = set(get_args(FsToolName)) - {"execute"}
-    for name in ("access-control.example.json", "access-control.json"):
-        path = _REPO_ROOT / "config" / name
-        if not path.exists():
-            print(f"     (skipped: no config/{name})")
-            continue
-        blocked = set(load_access_policy(str(path)).global_policy.blocked_tools)
-        assert file_tools - blocked == {"read_file"}, (name, sorted(file_tools - blocked))
+    for name, policy in _shipped():
+        blocked = set(policy.global_policy.blocked_tools)
+        assert set(FILE_TOOLS) & blocked == {"delete"}, (name, sorted(set(FILE_TOOLS) & blocked))
 
 
-def test_the_build_fails_on_a_blocked_name_the_backend_does_not_have() -> None:
+def test_the_build_fails_on_a_name_the_backend_does_not_have() -> None:
     saved = agent_mod.get_access_policy
-    agent_mod.get_access_policy = lambda: _policy({}, {"blocked_tools": ["lss"]})
+    agent_mod.get_access_policy = lambda: _policy(global_policy=_global(blocked=["lss"]))
     try:
         agent_mod._build_agent_sync(InMemorySaver())
     except AccessControlConfigError as exc:
-        assert "global.blocked_tools: 'lss'" in str(exc)
+        assert "global.blocked_tools: 'lss' is not a tool" in str(exc)
     else:
-        raise AssertionError("the build accepted a blocked name the backend does not have")
+        raise AssertionError("the build accepted a name the backend does not have")
     finally:
         agent_mod.get_access_policy = saved
+
+
+def _registered(policy: AccessPolicy, configured: list[dict]) -> tuple[list[dict], list[str]]:
+    """The subagents the build registers where ``configured`` are configured, and the
+    warnings it logs."""
+
+    saved = agent_mod.CONFIGURED_SUBAGENTS
+    agent_mod.CONFIGURED_SUBAGENTS = configured
+    try:
+        with _logged(logger=agent_mod.logger) as warnings:
+            registered = agent_mod._registered_subagents(policy)
+    finally:
+        agent_mod.CONFIGURED_SUBAGENTS = saved
+    return registered, warnings
+
+
+def test_a_subagent_is_registered_where_it_is_configured_and_on() -> None:
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: [], _ADF: []})},
+        _global(off=[_ADF]),
+    )
+    registered, warnings = _registered(
+        policy, [SERVICENOW_SUBAGENT, ADF_SUBAGENT, ADLS_SUBAGENT]
+    )
+    assert [spec["name"] for spec in registered] == [_SERVICENOW, _ADLS]
+    assert warnings == [
+        (
+            f"Subagent {_DATABRICKS!r} is on in the access-control file but NOT registered: "
+            "set DATABRICKS_WORKSPACE_MAPPING to enable it. Its questions will fall through to "
+            "the orchestrator's tools."
+        ),
+        f"Subagent {_ADLS!r} is registered but the access-control file grants it to no one.",
+    ]
+
+
+def test_a_registered_subagent_enforces_the_grant_itself() -> None:
+    """Its own AccessControlMiddleware, innermost but for the SharedContextMiddleware,
+    which changes no tool; no tool blocked for everyone."""
+
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, subagents={_SERVICENOW: []})},
+        _global(blocked=["ai_search_tool"]),
+    )
+    (servicenow,), _ = _registered(policy, [SERVICENOW_SUBAGENT])
+    spec_tools = [tool.name for tool in SERVICENOW_SUBAGENT["tools"]]
+    assert "ai_search_tool" in spec_tools  # the spec itself is left alone
+    assert [tool.name for tool in servicenow["tools"]] == [
+        name for name in spec_tools if name != "ai_search_tool"
+    ]
+    *spec_middleware, access, context, scope = servicenow["middleware"]
+    assert isinstance(access, AccessControlMiddleware) and access.agent == _SERVICENOW
+    assert isinstance(context, SharedContextMiddleware) and context.agent == _SERVICENOW
+    assert isinstance(scope, HandoverScopeMiddleware) and scope.agent == _SERVICENOW
+    assert spec_middleware == list(SERVICENOW_SUBAGENT.get("middleware", ()))
+
+
+def test_a_caller_without_databricks_never_builds_its_client() -> None:
+    """A group not granted databricks-agent never reaches the app's Databricks client,
+    though the same delegation does for a caller granted it."""
+
+    import v1.core.tools.databricks.sql.tools as sql_tools
+    from v1.core.tools.databricks import client as databricks_client
+    from v1.core.tools.databricks.sql.scope import DataScope
+    from v1.core.tools.databricks.workspace_mapping import Workspace
+
+    hosts: list[str] = []
+
+    async def app_workspace_client(host: str) -> object:
+        hosts.append(host)
+        raise RuntimeError("stop here")
+
+    workspace = Workspace(alias="main", label="Databricks", host="https://ws",
+                          sql_warehouse_id="wh", data_allowlist=None, scope=DataScope(),
+                          jobs_enabled=True)
+    settings = SimpleNamespace(databricks_sql_timeout_seconds=5,
+                               databricks_sql_poll_interval_seconds=1,
+                               databricks_sql_max_rows_to_model=5)
+    [run_sql] = [t for t in sql_tools.build_sql_tools(settings) if t.name == "run_sql"]
+    user = {"identity": "user:a"}
+
+    async def delegate(_request: _ToolCallRequest) -> str:
+        # Stands in for the databricks-agent running its first tool.
+        return await run_sql.ainvoke({"query": "SELECT 1"})
+
+    roster = [SERVICENOW_SUBAGENT, DATABRICKS_SUBAGENT]
+    policy = _policy(
+        {
+            _TEAM_A: _group("TEAM-A", 200, subagents={_SERVICENOW: []}),
+            _TEAM_B: _group("TEAM-B", 100, subagents={_SERVICENOW: [], _DATABRICKS: ["run_sql"]}),
+        }
+    )
+    saved = (sql_tools.app_workspace_client, sql_tools.run_workspace,
+             databricks_client.get_config)
+    sql_tools.app_workspace_client = app_workspace_client
+    sql_tools.run_workspace = lambda: (workspace, False)
+    databricks_client.get_config = lambda: {"configurable": {"langgraph_auth_user": user}}
+    try:
+        for group, reached in ((_TEAM_A, False), (_TEAM_B, True)):
+            hosts.clear()
+            with _caller(policy, group):
+                out = asyncio.run(
+                    AccessControlMiddleware(ORCHESTRATOR, task_subagents=roster).awrap_tool_call(
+                        _delegation(_DATABRICKS, "call_30"), delegate
+                    )
+                )
+            assert (hosts == ["https://ws"]) is reached, (group, hosts)
+            assert isinstance(out, ToolMessage) is not reached, (group, out)
+    finally:
+        (sql_tools.app_workspace_client, sql_tools.run_workspace,
+         databricks_client.get_config) = saved
 
 
 # -- the real agent -------------------------------------------------------------
@@ -932,21 +1357,21 @@ def _recording_model(replies: list[AIMessage]) -> _RecordingStandIn:
 
 @contextmanager
 def _agent(
-    model: _RecordingStandIn, policy: AccessPolicy, roster: list[dict] | None = None
+    model: _RecordingStandIn, policy: AccessPolicy, configured: list[dict] | None = None
 ) -> Iterator[Any]:
-    """The real agent with ``roster`` as its subagents (by default ServiceNow and ADF)."""
+    """The real agent where ``configured`` are configured (by default ServiceNow and ADF)."""
 
     # The model stays patched for the whole test: the safety classifier fetches
-    # it on every turn. adf-agent is registered only when ADF is configured.
+    # it on every turn.
     saved = (
         agent_mod.get_azure_chat_model,
         agent_mod.get_access_policy,
-        agent_mod.ENABLED_SUBAGENTS,
+        agent_mod.CONFIGURED_SUBAGENTS,
         ac.get_access_policy,
     )
     agent_mod.get_azure_chat_model = lambda: model
     agent_mod.get_access_policy = lambda: policy
-    agent_mod.ENABLED_SUBAGENTS = [SERVICENOW_SUBAGENT, ADF_SUBAGENT] if roster is None else roster
+    agent_mod.CONFIGURED_SUBAGENTS = _ROSTER if configured is None else configured
     ac.get_access_policy = lambda: policy
     try:
         yield agent_mod._build_agent_sync(InMemorySaver())
@@ -954,7 +1379,7 @@ def _agent(
         (
             agent_mod.get_azure_chat_model,
             agent_mod.get_access_policy,
-            agent_mod.ENABLED_SUBAGENTS,
+            agent_mod.CONFIGURED_SUBAGENTS,
             ac.get_access_policy,
         ) = saved
 
@@ -981,89 +1406,143 @@ def _run_turn(graph: Any, groups: list[str]) -> list[Any]:
     return result["messages"]
 
 
+def _split(offered: list[dict[str, str]]) -> tuple[list[dict], list[dict]]:
+    """The model calls of the orchestrator (offered ``task``) and of subagents."""
+
+    orchestrator = [tools for tools in offered if TASK_TOOL_NAME in tools]
+    return orchestrator, [tools for tools in offered if TASK_TOOL_NAME not in tools]
+
+
+def _results(messages: list[Any]) -> dict[str, str]:
+    return {m.tool_call_id: m.content for m in messages if isinstance(m, ToolMessage)}
+
+
 _E2E_POLICY = _policy(
-    {_TEAM_B: {"blocked_tools": ["write_file"], "blocked_subagents": [_ADF]}},
-    {"blocked_tools": ["ls", "grep"]},
+    {
+        _TEAM_A: _group(
+            "TEAM-A",
+            200,
+            ["read_file", "write_file", "ls", "ai_search_tool", "read_url"],
+            {
+                _SERVICENOW: ["read_file", "servicenow_list_tickets", "servicenow_get_ticket_detail"],
+                _ADF: ["read_file", "find_pipelines"],
+            },
+            search_index="index-a",
+        ),
+        _TEAM_B: _group(
+            "TEAM-B",
+            100,
+            ["read_file", "ai_search_tool"],
+            {_SERVICENOW: ["read_file", "servicenow_list_tickets"]},
+            search_index="index-b",
+        ),
+    },
+    _global(blocked=["ls", "grep"]),
 )
 
 
-def test_the_policy_holds_in_every_stack_of_the_real_agent() -> None:
-    """A restricted caller: the orchestrator and the ServiceNow subagent are each
-    offered no blocked tool, adf-agent is not listed, and the stray calls the
-    model makes anyway are refused before they run."""
+def test_the_grant_holds_in_every_stack_of_the_real_agent() -> None:
+    """TEAM-B: the orchestrator and the ServiceNow subagent are each offered exactly
+    what TEAM-B is granted there, adf-agent is not listed, and the stray calls the
+    model makes anyway, in either stack, are refused before they run."""
 
     model = _recording_model(
         [
             _calls(
                 _delegate(_ADF, "call_adf"),
                 ("ls", {"path": "/"}, "call_ls"),
+                ("write_file", {"file_path": "/a.md", "content": "x"}, "call_write"),
                 ("made_up", {}, "call_made_up"),
             ),
             _calls(_delegate(_SERVICENOW, "call_servicenow")),
+            _calls(("servicenow_get_ticket_detail", {"number": "INC0000001"}, "call_detail")),
             AIMessage(content="ServiceNow report."),
             AIMessage(content="All done."),
         ]
     )
-    with _agent(model, _E2E_POLICY) as graph:
+    with _agent(model, _E2E_POLICY) as graph, _logged() as warnings:
         messages = _run_turn(graph, [_TEAM_B])
 
     assert messages[-1].content == "All done."
     assert model.replies == []
-    orchestrator, subagents = [], []
-    for offered in model.offered:
-        (orchestrator if TASK_TOOL_NAME in offered else subagents).append(offered)
-    assert len(orchestrator) == 3 and len(subagents) == 1, model.offered
-    (servicenow,) = subagents
-    assert "servicenow_list_tickets" in servicenow
-    for offered in model.offered:
-        assert not {"ls", "grep", "write_file"} & set(offered), sorted(offered)
-        assert "read_file" in offered
-        assert "find_pipelines" not in offered  # adf-agent never ran
+    orchestrator, subagents = _split(model.offered)
+    assert len(orchestrator) == 3 and len(subagents) == 2, model.offered
     for offered in orchestrator:
-        listing = offered[TASK_TOOL_NAME]
-        assert f"- {_ADF}:" not in listing and f"- {_SERVICENOW}:" in listing
+        assert set(offered) == {"read_file", "ai_search_tool", TASK_TOOL_NAME}, sorted(offered)
+        assert offered[TASK_TOOL_NAME] == _task_tool([SERVICENOW_SUBAGENT]).description
+    for offered in subagents:
+        assert set(offered) == {"read_file", "servicenow_list_tickets"}, sorted(offered)
 
-    results = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
-    assert results["call_adf"].content == (
+    results = _results(messages)
+    assert results["call_adf"] == (
         "We cannot invoke subagent adf-agent because it does not exist, the only "
         f"allowed types are `{_SERVICENOW}`"
     )
-    assert results["call_ls"].content == "Error: ls is not a valid tool."
-    assert results["call_made_up"].content == "Error: made_up is not a valid tool."
-    assert results["call_servicenow"].content == "ServiceNow report."
+    assert results["call_ls"] == "Error: ls is not a valid tool."
+    assert results["call_write"] == "Error: write_file is not a valid tool."
+    assert results["call_made_up"] == "Error: made_up is not a valid tool."
+    assert results["call_servicenow"] == "ServiceNow report."
+    refused = sorted(m.split(",")[0] for m in warnings if m.startswith("Refused"))
+    assert refused == [
+        "Refused a call to ls in orchestrator",
+        f"Refused a call to servicenow_get_ticket_detail in {_SERVICENOW}",
+        "Refused a call to write_file in orchestrator",
+        "Refused task delegation to adf-agent",
+    ], warnings
 
 
-def test_the_global_list_blocks_a_subagent_for_a_caller_in_no_group() -> None:
-    """The real agent: adf-agent, blocked in ``global``, is not listed for a caller
-    the file has no group for, and the delegation the model makes anyway is
-    refused before it runs."""
+def test_a_caller_in_no_configured_group_is_offered_nothing_in_the_real_agent() -> None:
+    for groups in ([], [_STRANGER]):
+        model = _recording_model(
+            [
+                _calls(
+                    _delegate(_SERVICENOW, "call_servicenow"),
+                    ("read_file", {"file_path": "/a"}, "call_read"),
+                ),
+                AIMessage(content="Done."),
+            ]
+        )
+        with _agent(model, _E2E_POLICY) as graph:
+            messages = _run_turn(graph, groups)
 
-    model = _recording_model([_calls(_delegate(_ADF, "call_adf")), AIMessage(content="Done.")])
-    with _agent(model, _policy({_TEAM_A: {}}, {"blocked_subagents": [_ADF]})) as graph:
-        messages = _run_turn(graph, [])
-
-    assert len(model.offered) == 2, model.offered  # the orchestrator's two calls
-    for offered in model.offered:
-        listing = offered[TASK_TOOL_NAME]
-        assert f"- {_ADF}:" not in listing and f"- {_SERVICENOW}:" in listing
-    (result,) = [m for m in messages if isinstance(m, ToolMessage)]
-    assert result.content == (
-        "We cannot invoke subagent adf-agent because it does not exist, the only "
-        f"allowed types are `{_SERVICENOW}`"
-    )
+        assert model.offered == [{}, {}], model.offered  # the orchestrator's two calls
+        results = _results(messages)
+        assert results["call_servicenow"] == "Error: task is not a valid tool.", groups
+        assert results["call_read"] == "Error: read_file is not a valid tool.", groups
 
 
-def test_a_caller_with_no_restriction_keeps_every_capability() -> None:
+def test_a_caller_in_two_groups_gets_only_the_top_groups_grant_in_the_real_agent() -> None:
     model = _recording_model([AIMessage(content="Hello.")])
-    with _agent(model, _policy({_TEAM_B: {"blocked_tools": ["write_file"]}})) as graph:
-        _run_turn(graph, [_TEAM_A])
+    with _agent(model, _E2E_POLICY) as graph:
+        _run_turn(graph, [_TEAM_B, _TEAM_A])
 
     (offered,) = model.offered
-    assert {"ls", "grep", "write_file", "read_file", "ai_search_tool"} <= set(offered)
-    expected = _task_tool([SERVICENOW_SUBAGENT, ADF_SUBAGENT])
-    assert offered[TASK_TOOL_NAME] == expected.description
-    # Every tool the orchestrator offers can be named in an access-control file.
-    assert set(offered) <= _known()[0], set(offered) - _known()[0]
+    # TEAM-A's grant, less ls, which global blocks.
+    assert set(offered) == {
+        "read_file",
+        "write_file",
+        "ai_search_tool",
+        "read_url",
+        TASK_TOOL_NAME,
+    }, sorted(offered)
+    assert offered[TASK_TOOL_NAME] == _task_tool([SERVICENOW_SUBAGENT, ADF_SUBAGENT]).description
+
+
+def test_a_subagent_global_turns_off_is_not_in_the_real_agent() -> None:
+    policy = _policy(
+        {_TEAM_A: _group("TEAM-A", 100, ["read_file"], {_SERVICENOW: [], _ADF: []})},
+        _global(off=[_ADF]),
+    )
+    model = _recording_model([_calls(_delegate(_ADF, "call_adf")), AIMessage(content="Done.")])
+    with _agent(model, policy) as graph:
+        messages = _run_turn(graph, [_TEAM_A])
+
+    for offered in model.offered:
+        assert offered[TASK_TOOL_NAME] == _task_tool([SERVICENOW_SUBAGENT]).description
+    assert _results(messages)["call_adf"] == (
+        "We cannot invoke subagent adf-agent because it does not exist, the only "
+        f"allowed types are `{_SERVICENOW}`"
+    )
 
 
 def test_the_agent_has_no_general_purpose_subagent() -> None:
@@ -1071,16 +1550,62 @@ def test_the_agent_has_no_general_purpose_subagent() -> None:
     is not listed, and a call to it runs nothing."""
 
     model = _recording_model([_calls(_delegate(_GP, "call_gp")), AIMessage(content="Done.")])
-    with _agent(model, _policy()) as graph:
+    with _agent(model, _E2E_POLICY) as graph:
         messages = _run_turn(graph, [_TEAM_A])
 
     assert len(model.offered) == 2, model.offered  # the orchestrator's two calls
     assert f"- {_GP}:" not in model.offered[0][TASK_TOOL_NAME]
-    (result,) = [m for m in messages if isinstance(m, ToolMessage)]
-    assert result.content == (
+    assert _results(messages)["call_gp"] == (
         f"We cannot invoke subagent {_GP} because it does not exist, the only "
         f"allowed types are `{_SERVICENOW}`, `{_ADF}`"
     )
+
+
+def _built_tools(policy: AccessPolicy) -> dict[str, set[str]]:
+    """Each stack's tools in the real agent, every subagent configured, before the
+    grant is applied. TEAM-A hands work to every subagent once."""
+
+    seen: dict[str, set[str]] = {}
+    restricted = AccessControlMiddleware._restricted
+
+    def recording(self: AccessControlMiddleware, request: Any) -> Any:
+        seen.setdefault(self.agent, set()).update(ac._tool_name(t) for t in request.tools)
+        return restricted(self, request)
+
+    model = _recording_model(
+        [
+            _calls(*(_delegate(name, f"call_{name}") for name in _SUBAGENTS)),
+            *(AIMessage(content="Report.") for _ in _SUBAGENTS),
+            AIMessage(content="All done."),
+        ]
+    )
+    AccessControlMiddleware._restricted = recording
+    try:
+        with _agent(model, policy, configured=list(ALL_SUBAGENTS)) as graph:
+            messages = _run_turn(graph, [_TEAM_A])
+    finally:
+        AccessControlMiddleware._restricted = restricted
+    assert messages[-1].content == "All done." and model.replies == [], messages[-1]
+    return seen
+
+
+def test_each_stack_is_built_with_exactly_the_tools_the_catalog_lists() -> None:
+    """What the editor offers is what the agent has, and global's blocks are not built."""
+
+    grant = {name: ["read_file"] for name in _SUBAGENTS}
+    built = _built_tools(_policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], grant)}))
+    catalog = _catalog()
+    assert set(built) == set(catalog), sorted(built)
+    for agent, tools in built.items():
+        tools -= {TASK_TOOL_NAME}
+        assert tools == catalog[agent], (agent, sorted(tools ^ catalog[agent]))
+
+    blocked = ["read_url", "ai_search_tool", "run_sql"]
+    built = _built_tools(
+        _policy({_TEAM_A: _group("TEAM-A", 100, ["read_file"], grant)}, _global(blocked=blocked))
+    )
+    for agent, tools in built.items():
+        assert not tools & set(blocked), (agent, sorted(tools & set(blocked)))
 
 
 def _main() -> int:

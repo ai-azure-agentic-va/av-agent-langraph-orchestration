@@ -104,8 +104,10 @@ def _env(**overrides):
 _TEAM_ID = "6f1c2b9e-0d4a-4c8e-9a51-3e7b2d1f8c40"
 _OTHER_ID = "0b7e4d2a-9c13-4f6e-8d25-a1f3c6e9b704"
 _TEAM_POLICY = {
-    "version": 1,
-    "groups": {_TEAM_ID: {"display_name": "TEAM-A", "search_index": "team-a-index"}},
+    "version": 2,
+    "groups": {
+        _TEAM_ID: {"display_name": "TEAM-A", "priority": 100, "search_index": "team-a-index"}
+    },
 }
 
 
@@ -511,14 +513,14 @@ def test_authenticate_end_to_end_rs256() -> None:
     token = jwt.encode(claims, _RSA_PRIV, algorithm="RS256", headers={"kid": _RSA_KID})
     with (
         _env(APP_ENV="local", AGENT_AUTH_GRAPH_GROUPS_FALLBACK="false"),
-        _access_file({"version": 1, "groups": {_TEAM_ID: {}}}),
+        _access_file(_TEAM_POLICY),
     ):
         principal = auth.authenticate_authorization("Bearer " + token)
     assert principal.subject == "user-oid"
     assert principal.auth_mode == "jwt"
     assert "api.read" in principal.scopes
     assert principal.tenant == "tenant-1"
-    assert principal.groups == (_TEAM_ID,)
+    assert principal.groups == (_TEAM_ID, "TEAM-A")
 
 
 def test_authenticate_rejects_missing_required_scope() -> None:
@@ -576,7 +578,7 @@ def test_authenticate_exports_no_groups_when_nothing_is_mapped() -> None:
     token = jwt.encode(claims, _RSA_PRIV, algorithm="RS256", headers={"kid": _RSA_KID})
     with (
         _env(APP_ENV="local", AGENT_AUTH_GRAPH_GROUPS_FALLBACK="false"),
-        _access_file({"version": 1}),
+        _access_file({"version": 2}),
     ):
         principal = auth.authenticate_authorization("Bearer " + token)
     assert principal.groups == ()

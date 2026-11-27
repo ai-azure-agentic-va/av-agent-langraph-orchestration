@@ -709,7 +709,12 @@ async def ai_search_tool(
     # Imported here: the middlewares package imports this module.
     from v1.core.middlewares.access_control import caller_access
 
-    index_name = caller_access(caller_groups).search_index or settings.azure_ai_search_default_index
+    index_name = caller_access(caller_groups).search_index
+    if index_name is None:
+        # The policy grants this tool only along with an index, so a caller with no
+        # index is one it was not granted to: there is nothing they may search.
+        logger.warning("ai_search_tool refused: the caller's access grant names no search index.")
+        return "Knowledge base search is not available.", []
     # The semantic configuration is a property of the resolved index, not the
     # caller's group — look it up by index name, falling back to the global
     # default for any index not explicitly mapped. Sending the wrong index's
@@ -720,11 +725,10 @@ async def ai_search_tool(
     )
     # Diagnostic: confirms groups reach the tool and which index/config was chosen.
     logger.debug(
-        "ai_search index routing: group_count=%d index=%s semantic_config=%s (default=%s)",
+        "ai_search index routing: group_count=%d index=%s semantic_config=%s",
         len(caller_groups),
         index_name,
         semantic_configuration,
-        settings.azure_ai_search_default_index,
     )
 
     # Resolve the turn's document registry here (in the run context) so [n]

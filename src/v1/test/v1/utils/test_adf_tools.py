@@ -15,6 +15,7 @@ Runs standalone (``python test_adf_tools.py``) or under pytest.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -44,12 +45,10 @@ class _Settings:
         mapping: dict,
         default: str | None = None,
         *,
-        write_enabled: bool = False,
         write_allowlist: list[str] | None = None,
     ) -> None:
         self.adf_factory_mapping = mapping
         self.adf_default_factory = default
-        self.adf_write_enabled = write_enabled
         self.adf_write_factory_allowlist = write_allowlist or []
 
 
@@ -1286,6 +1285,132 @@ def test_run_details_reports_an_unknown_run_id() -> None:
         assert named.endswith("or one in another factory, is not found either.")
     finally:
         restore()
+
+
+# A failed activity's error line is often only ADF's wrapper, and its output holds
+# what went wrong. Seen on stage: a notebook's error said "see run output for
+# details" while its output's runError said the schema did not exist.
+_WRAPPED = (
+    "Databricks execution failed with error state: Terminated, error message: Workload "
+    "failed, see run output for details. For more details please check the run page url: "
+    "https://adb-1.azuredatabricks.net/?o=1#job/{job}/run/{run}."
+)
+_NOTEBOOK_ERROR = "[SCHEMA_NOT_FOUND] The schema `lake.raw` cannot be found."
+
+
+def _notebook_attempt(run: int, start: int) -> _Activity:
+    return _Activity(
+        "RawLoad",
+        "DatabricksNotebook",
+        "Failed",
+        error={"errorCode": "3204", "message": _WRAPPED.format(job=run + 1, run=run)},
+        output={
+            "runError": _NOTEBOOK_ERROR,
+            "runPageUrl": f"https://adb-1.azuredatabricks.net/?o=1#job/{run + 1}/run/{run}",
+            "billingReference": {"activityType": "ExternalActivity"},
+            "executionDuration": 230,
+        },
+        activity_run_id=f"act-{start}",
+    )
+
+
+def _details_and_tree(activities: list) -> tuple[str, str]:
+    client = _FakeClient(runs={"r1": _Run("r1", "pl_etl", "Failed")}, activities={"r1": activities})
+    restore = _patch(_Settings({"fin": _FIN}), client)
+    try:
+        details = _run(adf.get_pipeline_run_details.ainvoke({"run_id": "r1"}))
+        tree = _run(adf.get_pipeline_run_tree.ainvoke({"run_id": "r1"}))
+    finally:
+        restore()
+    return details, tree
+
+
+def test_a_failed_activity_shows_the_error_its_output_reports() -> None:
+    activities = [
+        _notebook_attempt(42, 1),
+        # Another activity type: a copy's errors, beside a count that is no error.
+        _Activity(
+            "CopyRows",
+            "Copy",
+            "Failed",
+            error={"errorCode": "2200", "message": "Copy failed."},
+            output={"errors": [{"Code": 11000, "Message": "Row 7 is too long."}], "rowsCopied": 0},
+            activity_run_id="act-2",
+        ),
+        # Nothing new in the output, as real copy and Fail activities report it: an
+        # errors list whose message is the error line's, the error code again, and an
+        # empty list and a count, which are no error.
+        _Activity(
+            "SyncPage",
+            "Copy",
+            "Failed",
+            error={"errorCode": "2200", "message": "Failure happened on 'Source' side."},
+            output={
+                "errors": [
+                    {"Code": 23353, "Message": "Failure happened on 'Source' side.", "Data": {}}
+                ],
+                "dataRead": 0,
+            },
+            activity_run_id="act-5",
+        ),
+        _Activity(
+            "Stop",
+            "Fail",
+            "Failed",
+            error={"errorCode": "FIXTURE-1", "message": "Injected failure."},
+            output={"errorCode": "FIXTURE-1", "message": "Injected failure."},
+            activity_run_id="act-6",
+        ),
+        _Activity(
+            "Notify",
+            "WebActivity",
+            "Failed",
+            error={"errorCode": "2108", "message": "Bad gateway from the webhook."},
+            output={"error": "Bad gateway from the webhook.", "errors": [], "errorCount": 0},
+            activity_run_id="act-3",
+        ),
+        # A succeeded activity keeps its output line as before, and no error line.
+        _Activity(
+            "SetDate", "SetVariable", "Succeeded", output={"lastError": "x"}, activity_run_id="a4"
+        ),
+    ]
+    details, tree = _details_and_tree(activities)
+    for result in (details, tree):
+        assert f"output runError: {_NOTEBOOK_ERROR}" in result, result
+        # Only a structure's message text, never the structure.
+        assert "output errors: Row 7 is too long." in result and "11000" not in result
+        assert "billingReference" not in result.split("output runError")[1].split("\n")[0]
+        assert "error 2108: Bad gateway from the webhook." in result
+        assert result.count("Bad gateway from the webhook.") == 1, result
+        assert "errorCount" not in result and "23353" not in result
+        assert result.count("Failure happened on 'Source' side.") == 1, result
+        assert "output errorCode" not in result and result.count("FIXTURE-1") == 1
+    assert "output: {'lastError': 'x'}" in details
+
+
+def test_the_tree_prints_a_failure_repeated_alike_once_and_the_details_every_attempt() -> None:
+    """A retried activity is one failure, however many attempts its retry policy made:
+    the tree prints it once, at its last attempt, with the count."""
+
+    attempts = [_notebook_attempt(run, i) for i, run in enumerate((101, 202, 303))]
+    details, tree = _details_and_tree(attempts)
+    line = "• RawLoad [DatabricksNotebook] → Failed (3 times with the same error, shown once)"
+    assert line in tree, tree
+    assert tree.count(_NOTEBOOK_ERROR) == 1 and tree.count("error 3204") == 1, tree
+    assert "#job/304/run/303" in tree and "#job/102/run/101" not in tree  # the last attempt
+    assert "(3 activities: 3 failed)" in tree
+    # The run's details are the full record: every attempt, with its own link.
+    assert details.count(_NOTEBOOK_ERROR) == 3
+    assert all(f"#job/{run + 1}/run/{run}" in details for run in (101, 202, 303))
+
+    # Failures that differ stay apart, as loop iterations on different inputs do.
+    different = [
+        _Activity("LoadOne", "Copy", "Failed", error={"message": "File a.csv is missing."}),
+        _Activity("LoadOne", "Copy", "Failed", error={"message": "File b.csv is missing."}),
+    ]
+    _, tree = _details_and_tree(different)
+    assert tree.count("• LoadOne [Copy] → Failed\n") == 2, tree
+    assert "a.csv" in tree and "b.csv" in tree and "times" not in tree
 
 
 def test_a_name_matching_several_pipelines_lists_them_as_facts() -> None:
@@ -4302,7 +4427,6 @@ def test_manage_trigger_executes_idempotently_and_verifies() -> None:
     restore = _patch(
         _Settings(
             {"fin": _FIN},
-            write_enabled=True,
             write_allowlist=["fin"],
         ),
         client,
@@ -4332,7 +4456,6 @@ def test_manage_trigger_write_requires_factory_allowlist() -> None:
         _Settings(
             {"fin": _FIN, "risk": _RISK},
             default="risk",
-            write_enabled=True,
             write_allowlist=["fin"],
         ),
         clients_by_subscription={"sub-1": _FakeClient(), "sub-2": risk},
@@ -4356,28 +4479,28 @@ def test_manage_trigger_write_requires_factory_allowlist() -> None:
 
 
 def test_both_write_refusals_read_the_same() -> None:
-    """'Writes are off' and 'not this factory' must be indistinguishable.
+    """'No factory takes changes' and 'not this factory' must be indistinguishable.
 
     Different wording would itself tell the user that some other factory does
     accept changes.
     """
     restore = _patch(_Settings({"fin": _FIN}), _FakeClient())
     try:
-        writes_off = adf._write_guard("fin")
+        none_allowed = adf._write_guard("fin")
     finally:
         restore()
     restore = _patch(
-        _Settings({"fin": _FIN, "risk": _RISK}, write_enabled=True, write_allowlist=["risk"]),
+        _Settings({"fin": _FIN, "risk": _RISK}, write_allowlist=["risk"]),
         _FakeClient(),
     )
     try:
         not_allowed = adf._write_guard("fin")
     finally:
         restore()
-    assert writes_off is not None and writes_off == not_allowed
+    assert none_allowed is not None and none_allowed == not_allowed
     # The model repeats what it is given; 'write blocked' reached chat that way.
     for word in ("blocked", "write", "permi", "allow"):
-        assert word not in writes_off.lower()
+        assert word not in none_allowed.lower()
 
 
 def _authorization_failed() -> HttpResponseError:
@@ -4403,7 +4526,7 @@ def test_manage_trigger_authorization_failure_names_no_identity() -> None:
 
     client.triggers.begin_start = _denied
     restore = _patch(
-        _Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client
+        _Settings({"fin": _FIN}, write_allowlist=["fin"]), client
     )
     try:
         result = _run(
@@ -4448,8 +4571,7 @@ def test_a_trigger_in_two_factories_is_ambiguous_and_never_changed() -> None:
     fin = _FakeClient(triggers={"TR_A": "Stopped"})
     risk = _FakeClient(triggers={"TR_A": "Stopped"})
     settings = _Settings(
-        {"fin": _FIN, "risk": _RISK}, default="fin", write_enabled=True,
-        write_allowlist=["fin", "risk"],
+        {"fin": _FIN, "risk": _RISK}, default="fin", write_allowlist=["fin", "risk"],
     )
     restore = _patch(settings, clients_by_subscription={"sub-1": fin, "sub-2": risk})
     try:
@@ -4512,7 +4634,7 @@ def test_a_trigger_named_with_other_separators_is_found_under_its_real_name() ->
 
 def test_a_differently_cased_trigger_name_is_changed_under_its_real_name() -> None:
     client = _FakeClient(triggers={"tr_UC6_Started": "Started"})
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     try:
         states = _run(adf.get_trigger_states.ainvoke({"trigger_names": ["TR_UC6_STARTED"]}))
         assert "tr_UC6_Started | adf-fin | Started | Enabled | —" in states
@@ -4535,7 +4657,7 @@ def test_a_differently_cased_trigger_name_is_changed_under_its_real_name() -> No
 def test_a_loosely_matched_trigger_is_changed_only_once_named_exactly() -> None:
     """QA-16: 'Disable trigger tr-UC6-Started' must not disable tr_UC6_Started unasked."""
     client = _FakeClient(triggers={"tr_UC6_Started": "Started"})
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     try:
         args = {
             "trigger_names": ["tr-UC6-Started"],
@@ -4575,7 +4697,7 @@ def test_a_trigger_is_changed_only_when_the_request_names_it() -> None:
     messages, tool results and summaries never do, and with no request nothing is named.
     """
     client = _FakeClient(triggers={"tr_A": "Started", "tr_B": "Started", "tr_C": "Stopped"})
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     asked = (
         'User asked: "disable the triggers". In Azure Data Factory, identify which '
         "triggers this refers to and perform a guarded disable operation."
@@ -4632,7 +4754,7 @@ def test_inside_adf_agent_the_request_is_the_task_it_was_handed() -> None:
     import uuid
 
     from langgraph.checkpoint.memory import InMemorySaver
-    from test_patch_tool_calls import _stand_in_model, _user
+    from test_patch_tool_calls import _caller_config, _stand_in_model, _user
 
     import v1.core.agent as agent_mod
     from v1.core.middlewares.access_control import TASK_TOOL_NAME
@@ -4664,15 +4786,15 @@ def test_inside_adf_agent_the_request_is_the_task_it_was_handed() -> None:
             *_turn(2, "Yes, disable trigger tr_A."),
         ]
     )
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
-    saved = (agent_mod.get_azure_chat_model, agent_mod.ENABLED_SUBAGENTS)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
+    saved = (agent_mod.get_azure_chat_model, agent_mod.CONFIGURED_SUBAGENTS)
     agent_mod.get_azure_chat_model = lambda: model
-    agent_mod.ENABLED_SUBAGENTS = [SERVICENOW_SUBAGENT, ADF_SUBAGENT]
+    agent_mod.CONFIGURED_SUBAGENTS = [SERVICENOW_SUBAGENT, ADF_SUBAGENT]
 
     async def _scenario(graph: Any) -> list[list]:
         calls = []
         for text in ("disable the triggers", "yes, go ahead"):
-            config = {"configurable": {"thread_id": str(uuid.uuid4()), "run_id": str(uuid.uuid4())}}
+            config = _caller_config(thread_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()))
             await graph.ainvoke(_user(text), config)
             calls.append(list(client.trigger_calls))
         return calls
@@ -4680,7 +4802,7 @@ def test_inside_adf_agent_the_request_is_the_task_it_was_handed() -> None:
     try:
         calls = _run(_scenario(agent_mod._build_agent_sync(InMemorySaver())))
     finally:
-        agent_mod.get_azure_chat_model, agent_mod.ENABLED_SUBAGENTS = saved
+        agent_mod.get_azure_chat_model, agent_mod.CONFIGURED_SUBAGENTS = saved
         restore()
     assert calls == [[], [("stop", "tr_A")]]
     assert not model.replies, "the scripted turns did not run to the end"
@@ -4690,7 +4812,7 @@ def test_a_refused_factory_is_reported_under_the_real_trigger_name_without_a_que
     """QA-18: the outcome at once — confirming the name first would only lead to the refusal."""
     risk = _FakeClient(triggers={_FX60: "Stopped"})
     settings = _Settings(
-        {"fin": _FIN, "risk": _RISK}, default="fin", write_enabled=True, write_allowlist=["fin"]
+        {"fin": _FIN, "risk": _RISK}, default="fin", write_allowlist=["fin"]
     )
     restore = _patch(settings, clients_by_subscription={"sub-1": _FakeClient(), "sub-2": risk})
     try:
@@ -4747,7 +4869,7 @@ def test_a_trigger_name_pattern_lists_every_trigger_it_matches() -> None:
 
 def test_a_trigger_two_requested_names_reach_is_one_row_under_its_exact_name() -> None:
     client = _FakeClient(triggers={"tr_UC6_Started": "Started", "tr_UC6_Other": "Started"})
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     try:
         states = _run(
             adf.get_trigger_states.ainvoke({"trigger_names": ["*UC6*", "*Started*"]})
@@ -4775,7 +4897,7 @@ def test_a_trigger_two_requested_names_reach_is_one_row_under_its_exact_name() -
 def test_a_trigger_name_pattern_is_capped_and_never_changes_a_trigger() -> None:
     cap = adf._TRIGGER_PATTERN_MAX
     client = _FakeClient(triggers={f"tr-q-{i:02}": "Started" for i in range(cap + 5)})
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     try:
         states = _run(adf.get_trigger_states.ainvoke({"trigger_names": ["TR_Q_*"]}))
         assert states.count(" | adf-fin | Started | Enabled | —") == cap
@@ -4886,7 +5008,7 @@ def _git_mode(client: _FakeClient, branch: str | None) -> _FakeClient:
 def test_a_trigger_change_in_a_git_mode_factory_says_studio_can_show_the_old_state() -> None:
     """QA: the enable succeeded while ADF Studio (git mode) still showed Disabled."""
     client = _git_mode(_FakeClient(triggers={"TR_A": "Stopped", "TR_B": "Stopped"}), "main")
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     try:
         result = _run(
             adf.manage_trigger_states.ainvoke(
@@ -4911,7 +5033,7 @@ def test_a_trigger_change_in_a_git_mode_factory_says_studio_can_show_the_old_sta
 
 def test_a_trigger_change_in_a_live_mode_factory_has_no_git_note() -> None:
     client = _git_mode(_FakeClient(triggers={"TR_A": "Stopped"}), None)
-    restore = _patch(_Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client)
+    restore = _patch(_Settings({"fin": _FIN}, write_allowlist=["fin"]), client)
     try:
         result = _run(
             adf.manage_trigger_states.ainvoke(
@@ -4991,7 +5113,7 @@ def test_rerun_failed_pipeline_blocks_duplicate_success() -> None:
     )
     client = _FakeClient(runs={"failed-1": failed, "success-2": duplicate})
     restore = _patch(
-        _Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client
+        _Settings({"fin": _FIN}, write_allowlist=["fin"]), client
     )
     try:
         result = _run(
@@ -5009,7 +5131,7 @@ def test_rerun_failed_pipeline_executes_from_failure_using_reference_run() -> No
     failed = _failed_rerun_fixture()
     client = _FakeClient(runs={"failed-1": failed}, created_run_id="new-run")
     restore = _patch(
-        _Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client
+        _Settings({"fin": _FIN}, write_allowlist=["fin"]), client
     )
     try:
         result = _run(
@@ -5035,7 +5157,7 @@ def test_rerun_authorization_failure_names_no_identity() -> None:
 
     client.pipelines.create_run = _denied
     restore = _patch(
-        _Settings({"fin": _FIN}, write_enabled=True, write_allowlist=["fin"]), client
+        _Settings({"fin": _FIN}, write_allowlist=["fin"]), client
     )
     try:
         result = _run(
@@ -5100,6 +5222,39 @@ def _correlate(**kwargs) -> str:
     return _run(adf.correlate_incident_with_pipeline_runs.ainvoke(kwargs))
 
 
+def test_the_shared_context_keeps_a_found_run_or_correlation_and_no_refusal() -> None:
+    """The shared context saves a lookup only when it found its record, and knows one
+    by the title these answers open with. These are the tools' own answers, so a
+    change to either title fails here rather than silently stopping the saves."""
+
+    from v1.core.middlewares.shared_context import RECORDED_TOOLS
+
+    run_record = RECORDED_TOOLS["get_pipeline_run_details"]
+    correlation_record = RECORDED_TOOLS["correlate_incident_with_pipeline_runs"]
+    runs = {"r1": _failed_at("r1", "pl_load", _TICKET_AT - timedelta(minutes=5))}
+    client = _FakeClient(pipelines=["pl_load"], runs=runs, activities={})
+    restore = _patch(_Settings({"fin": _FIN}), client)
+    try:
+        found = _run(adf.get_pipeline_run_details.ainvoke({"run_id": " r1 "}))
+        missing = _run(adf.get_pipeline_run_details.ainvoke({"run_id": "nope"}))
+        no_id = _run(adf.get_pipeline_run_details.ainvoke({"run_id": " "}))
+        number = "INC0000001"
+        correlated = _correlate(
+            incident_number=number, incident_text="pl_load failed", opened_at=_TICKET_TIME
+        )
+        refused = _correlate(incident_number=number)
+    finally:
+        restore()
+    assert run_record({"run_id": " r1 "}, found) == ("adf/runs/r1.md", found)
+    assert run_record({"run_id": "nope"}, missing) is None
+    assert run_record({"run_id": " "}, no_id) is None
+    assert correlation_record({"incident_number": number}, correlated) == (
+        f"adf/correlations/{number}.md",
+        correlated,
+    )
+    assert correlation_record({"incident_number": number}, refused) is None
+
+
 def test_a_ticket_run_that_already_has_a_card_is_not_linked_a_third_time() -> None:
     """The commonest correlation shape, and the one that triple-printed a URL.
 
@@ -5133,6 +5288,75 @@ def test_a_ticket_run_that_already_has_a_card_is_not_linked_a_third_time() -> No
         assert "correlated above." in ticket_lines[carded]
         assert "adf.azure.com" not in ticket_lines[carded], "its card links it already"
         assert f"{_STUDIO}/pipelineruns/{uncarded}?factory={_FIN_ARM}" in ticket_lines[uncarded]
+    finally:
+        restore()
+
+
+def _correlate_in_a_conversation(store, **kwargs) -> str:
+    """The correlation, run inside a graph with ``store`` as the run's store, as the
+    ADF subagent runs it."""
+
+    from typing import TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+
+    class _State(TypedDict):
+        out: str
+
+    async def node(_state: _State) -> dict:
+        return {"out": await adf.correlate_incident_with_pipeline_runs.ainvoke(kwargs)}
+
+    graph = StateGraph(_State)
+    graph.add_node("correlate", node)
+    graph.add_edge(START, "correlate")
+    graph.add_edge("correlate", END)
+    app = graph.compile(store=store)
+    return _run(app.ainvoke({"out": ""}, {"configurable": {"thread_id": "t1"}}))["out"]
+
+
+def test_a_ticket_looked_up_in_the_conversation_is_read_as_servicenow_returned_it() -> None:
+    """Seen live: the ServiceNow answer the orchestrator relayed showed no opened time,
+    and it invented one for the hand-over, so the runs were ranked around the wrong
+    moment. A ticket saved in the conversation's shared context wins over what was passed in;
+    without one, the arguments are used as before."""
+
+    from langgraph.store.memory import InMemoryStore
+
+    from v1.core.middlewares.shared_context import CONTEXT_NAMESPACE
+
+    saved_at = _TICKET_AT - timedelta(hours=2)
+    record = {
+        "ticket_number": "INC0000001",
+        "opened_at": saved_at.strftime("%Y-%m-%d %H:%M:%S") + " UTC",
+        "short_description": "pl_real_load failed",
+        "description": "The nightly load failed.",
+    }
+    store = InMemoryStore()
+    store.put(
+        (CONTEXT_NAMESPACE, "t1"),
+        "/tickets/INC0000001.json",
+        {"content": "Saved from servicenow_get_ticket_detail by x, now: exactly what it returned."
+         "\n\n" + json.dumps(record)},
+    )
+    client = _FakeClient(
+        pipelines=["pl_real_load", "pl_invented"],
+        runs={
+            "r1": _failed_at("r1", "pl_real_load", saved_at - timedelta(minutes=5)),
+            "r2": _failed_at("r2", "pl_invented", _TICKET_AT - timedelta(minutes=5)),
+        },
+    )
+    restore = _patch(_Settings({"fin": _FIN}), client)
+    try:
+        invented = {"incident_text": "pl_invented failed", "opened_at": _TICKET_TIME}
+        result = _correlate_in_a_conversation(store, incident_number="INC0000001", **invented)
+        assert "as ServiceNow returned it (/context/tickets/INC0000001.json)" in result
+        assert f"ticket opened : {adf._fmt_ts(saved_at)}" in result, result
+        assert "runId=r1" in result and "pl_invented" not in result
+        # Another ticket number, or none: nothing saved, so the arguments as before.
+        for number in ("INC0000002", ""):
+            result = _correlate_in_a_conversation(store, incident_number=number, **invented)
+            assert "as ServiceNow returned it" not in result
+            assert "runId=r2" in result and "runId=r1" not in result
     finally:
         restore()
 

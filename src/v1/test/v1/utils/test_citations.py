@@ -35,7 +35,7 @@ from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
-from test_patch_tool_calls import _AzureStandIn, _stand_in_model, _user
+from test_patch_tool_calls import _AzureStandIn, _caller_config, _stand_in_model, _user
 
 import v1.core.agent as agent_mod
 from v1.core.middlewares import citations
@@ -72,16 +72,16 @@ def _agent(model: _AzureStandIn, subagents: list[dict] | None = None) -> Iterato
     # because the safety classifier fetches it on every turn. adf-agent is
     # registered only when ADF is configured, so a test that needs it says so.
     saved = (agent_mod.get_azure_chat_model, ai_search_mod._run_search)
-    saved_subagents = agent_mod.ENABLED_SUBAGENTS
+    saved_subagents = agent_mod.CONFIGURED_SUBAGENTS
     agent_mod.get_azure_chat_model = lambda: model
     ai_search_mod._run_search = _fake_run_search
     if subagents is not None:
-        agent_mod.ENABLED_SUBAGENTS = subagents
+        agent_mod.CONFIGURED_SUBAGENTS = subagents
     try:
         yield agent_mod._build_agent_sync(InMemorySaver())
     finally:
         agent_mod.get_azure_chat_model, ai_search_mod._run_search = saved
-        agent_mod.ENABLED_SUBAGENTS = saved_subagents
+        agent_mod.CONFIGURED_SUBAGENTS = saved_subagents
 
 
 def _delegated_search(
@@ -110,7 +110,7 @@ def _delegated_search(
 def _turn_config(thread_id: str) -> dict[str, Any]:
     # A fresh run_id per turn, as langgraph-api assigns; the numbering registry
     # ai_search_tool and CitationsMiddleware share is keyed on it.
-    return {"configurable": {"thread_id": thread_id, "run_id": str(uuid.uuid4())}}
+    return _caller_config(thread_id=thread_id, run_id=str(uuid.uuid4()))
 
 
 async def _stream_turn(graph: Any, text: str, config: dict[str, Any]) -> list[list[dict]]:

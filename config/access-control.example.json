@@ -1,18 +1,19 @@
 {
-  "version": 1,
+  "version": 2,
   "global": {
+    "subagents": {
+      "servicenow-ticket-agent": true,
+      "adf-agent": true,
+      "adls-agent": false,
+      "databricks-agent": false
+    },
     "blocked_tools": [
-      "ls",
-      "grep",
-      "write_file",
-      "edit_file",
-      "delete",
-      "glob"
-    ],
-    "blocked_subagents": []
+      "delete"
+    ]
   },
   "groups": {
     "00000000-0000-0000-0000-000000000001": {
+      "alias": "INT",
       "display_name": "EXAMPLE-GROUP-INT",
       "priority": 200,
       "search_index": "example-rag-index",
@@ -22,21 +23,99 @@
           "message": "What can you help me with?"
         }
       ],
-      "blocked_tools": [],
-      "blocked_subagents": []
+      "orchestrator": {
+        "tools": [
+          "ls",
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob",
+          "grep",
+          "ai_search_tool",
+          "read_url"
+        ]
+      },
+      "subagents": {
+        "servicenow-ticket-agent": {
+          "tools": [
+            "ls",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob",
+            "grep",
+            "servicenow_get_ticket_detail",
+            "servicenow_list_tickets",
+            "servicenow_find_similar_resolutions",
+            "servicenow_search_knowledge",
+            "servicenow_list_change_requests",
+            "ai_search_tool",
+            "get_current_datetime",
+            "calculator"
+          ]
+        },
+        "adf-agent": {
+          "tools": [
+            "ls",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob",
+            "grep",
+            "list_factories",
+            "list_pipelines",
+            "find_pipelines",
+            "list_pipeline_runs",
+            "get_pipeline_run_details",
+            "get_pipeline_run_tree",
+            "get_pipeline_structure",
+            "correlate_incident_with_pipeline_runs",
+            "discover_pipelines_by_source_system",
+            "validate_pipeline_recovery",
+            "get_pipeline_runtime_estimate",
+            "analyze_pipeline_runtime",
+            "get_trigger_states",
+            "validate_trigger_states",
+            "manage_trigger_states",
+            "rerun_failed_pipeline",
+            "ai_search_tool"
+          ]
+        }
+      }
     },
     "00000000-0000-0000-0000-000000000002": {
+      "alias": "EXT",
       "display_name": "EXAMPLE-GROUP-EXT",
       "priority": 100,
       "search_index": "example-rag-index-ext",
       "starter_prompts": [],
-      "blocked_tools": [
-        "read_url"
-      ],
-      "blocked_subagents": [
-        "adf-agent",
-        "sttm-agent"
-      ]
+      "orchestrator": {
+        "tools": [
+          "ls",
+          "read_file",
+          "write_file",
+          "edit_file",
+          "glob",
+          "grep",
+          "ai_search_tool"
+        ]
+      },
+      "subagents": {
+        "servicenow-ticket-agent": {
+          "tools": [
+            "ls",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob",
+            "grep",
+            "servicenow_get_ticket_detail",
+            "servicenow_list_tickets",
+            "servicenow_search_knowledge",
+            "ai_search_tool"
+          ]
+        }
+      }
     }
   }
 }
