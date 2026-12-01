@@ -5,8 +5,9 @@ breaks and indentation, which markdown drops: copied into an answer, a recovery
 validation rendered as one paragraph ('Pipeline Name : pl_x Failed Run ID : …').
 Each of the subagent's model calls now sees those results laid out as markdown,
 line for line: a paragraph per header, a bullet per indented line, nested by its
-indentation, '**Label:** value' fields, and a column header in bold above its
-rows. Never a table, and never a word changed, dropped or moved. Only the view
+indentation, '**Label:** value' fields, a 3 to 5 column block as a markdown table
+and a wider one as a bold column header above its rows. Never a word changed,
+dropped or moved. Only the view
 changes: persisted messages, other tools' results and failed or non-text
 results are left exactly as they were.
 
@@ -107,6 +108,14 @@ def lines_stay_apart(markdown: str) -> None:
         if not line.strip():
             depth = -1
             continue
+        if line.startswith("|"):
+            # A table's lines sit together, with a blank line (or the edge) around them.
+            above = lines[index - 1] if index else ""
+            below = lines[index + 1] if index + 1 < len(lines) else ""
+            assert above.startswith("|") or not above.strip(), f"table joins: {line!r}"
+            assert below.startswith("|") or not below.strip(), f"table joins: {line!r}"
+            depth = -1
+            continue
         bullet = re.match(r"( *)- \S", line)
         if bullet:
             indent = len(bullet.group(1))
@@ -121,9 +130,12 @@ def lines_stay_apart(markdown: str) -> None:
 
 
 def _words(text: str) -> str:
-    """``text`` without its whitespace, list markers, bold and escapes."""
+    """``text`` without its whitespace, list markers, bold, escapes and table pipes."""
 
-    lines = (re.sub(r"^(?:[-•] +|\\)", "", line.strip()) for line in text.split("\n"))
+    lines = (line.strip() for line in text.split("\n"))
+    lines = (line for line in lines if not re.fullmatch(r"\|(?: --- \|)+", line))
+    lines = (re.sub(r"^\| (.*) \|$", r"\1", line) for line in lines)
+    lines = (re.sub(r"^(?:[-•] +|\\)", "", line) for line in lines)
     lines = (re.sub(r"^(\d+)\\", r"\1", line) for line in lines)
     return "".join(line.replace("**", "") for line in lines).replace(" ", "")
 
@@ -135,15 +147,17 @@ def test_a_recovery_validation_reads_one_field_per_bullet() -> None:
     assert as_markdown(RECOVERY) == RECOVERY_MARKDOWN
 
 
-def test_rows_stay_one_bullet_each_under_a_bold_column_header() -> None:
+def test_a_five_column_block_is_a_table() -> None:
     assert as_markdown(TRIGGERS).split("\n") == [
         "[adf-agent] Current trigger states (factory 'adf-fin') - 2/2 found",
         "",
-        "**Trigger | Factory | ADF State | Business State | Starts pipeline(s)**",
-        "",
-        "- tr_daily | adf-fin | Stopped | Disabled | pl_load",
+        "| Trigger | Factory | ADF State | Business State | Starts pipeline(s) |",
+        "| --- | --- | --- | --- | --- |",
+        "| tr_daily | adf-fin | Stopped | Disabled | pl_load |",
         # A row of capitalised words right below the header is still a row.
-        "- TRDAILY | Fin | Started | Enabled | Main",
+        "| TRDAILY | Fin | Started | Enabled | Main |",
+        "",
+        # The note below the rows is no row: it stays a line of its own.
         (
             "- **NOTE:** '*' is a name pattern (letter case and separators ignored); "
             "2 trigger(s) match it."
@@ -151,7 +165,33 @@ def test_rows_stay_one_bullet_each_under_a_bold_column_header() -> None:
     ]
 
 
+def test_a_three_column_block_is_a_table_and_a_pipe_in_a_cell_stays_in_it() -> None:
+    text = "[adf-agent] x\n  Trigger | Factory | Result\n  tr_a | adf-fin | a|b"
+    assert as_markdown(text).split("\n")[2:] == [
+        "| Trigger | Factory | Result |",
+        "| --- | --- | --- |",
+        "| tr_a | adf-fin | a\\|b |",
+    ]
+
+
+def test_rows_that_do_not_match_their_header_stay_bullets() -> None:
+    """One row a cell short (or long) would shift every cell after it into the
+    wrong column, so the block keeps the bold header and one bullet per row."""
+
+    text = (
+        "[adf-agent] x\n  Trigger | Factory | Result\n  tr_a | adf-fin | SUCCESS\n"
+        "  tr_b | adf-fin | ERROR | retry"
+    )
+    assert as_markdown(text).split("\n")[2:] == [
+        "**Trigger | Factory | Result**",
+        "",
+        "- tr_a | adf-fin | SUCCESS",
+        "- tr_b | adf-fin | ERROR | retry",
+    ]
+
+
 def test_group_headings_stand_above_their_rows() -> None:
+    # Seven columns are too wide for the chat: the rows stay bullets.
     assert as_markdown(DISCOVERY).split("\n")[2:] == [
         "**Factory | Pipeline | Status | Last Run | Run Id | Evidence | Open**",
         "",
@@ -220,7 +260,8 @@ def test_no_line_joins_another_and_no_word_changes() -> None:
         lines_stay_apart(markdown)
         assert _words(markdown) == _words(sample)
         assert as_markdown(markdown) == markdown, "laying it out twice changes it"
-        assert "|---" not in markdown.replace(" ", ""), "never a markdown table"
+        # Only the five-column trigger block is a table.
+        assert ("| --- |" in markdown) == (sample is TRIGGERS), sample
 
 
 def test_a_one_line_result_is_left_as_it_is() -> None:

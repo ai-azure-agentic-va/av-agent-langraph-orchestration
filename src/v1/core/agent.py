@@ -461,20 +461,21 @@ def _build_agent_sync(checkpointer: Any, store: Any = None) -> Any:
             # and return a graceful assistant message through the normal response
             # path, so the UI streams a readable reply instead of a raw 400 error.
             ModelErrorGuardMiddleware(),
+            # The overview of a complex turn, drawn in the background for View details,
+            # when TURN_OVERVIEW_DEPLOYMENT is set. Before the summary here, so its
+            # after_agent runs after the summary's: the summary, which the person waits
+            # for, never shares the deployment with the overview's call.
+            *(
+                [TurnOverviewMiddleware()]
+                if (settings.turn_overview_deployment or "").strip()
+                else []
+            ),
             # A short summary of a long final answer, for the UI to show first, when
             # ANSWER_SUMMARY_DEPLOYMENT is set. Listed before Citations so Citations'
             # after_agent runs first: a Stop during the summary loses only the summary.
             *(
                 [AnswerSummaryMiddleware()]
                 if (settings.answer_summary_deployment or "").strip()
-                else []
-            ),
-            # The overview of a complex turn, drawn in the background for View details,
-            # when TURN_OVERVIEW_DEPLOYMENT is set. After the summary here, so its
-            # after_agent runs first: the overview starts before the summary is written.
-            *(
-                [TurnOverviewMiddleware()]
-                if (settings.turn_overview_deployment or "").strip()
                 else []
             ),
             # Knowledge-base citations, at three points of a turn: strip [n]

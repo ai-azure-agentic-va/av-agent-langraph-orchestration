@@ -153,6 +153,7 @@ def test_prompt_contract() -> None:
         "your answer is all the user sees, so it carries the result",
         "Don't paste the SQL unless the user asks for it",
         "show them as a small Markdown table, only the rows `run_sql` returned",
+        "with at most 5 columns",
         "list 2-6 of them by full name, ask the user which one to use, and stop",
         "Never ask when the user has selected tables for this chat",
         # Tools run as the app: an access error (no caller, unavailable) is relayed as is,
@@ -234,6 +235,7 @@ def test_prompt_contract() -> None:
         "Your answer is all the user sees, so it carries the result",
         "Don't paste the SQL unless the user asks for it",
         "show them as a small Markdown table, only the rows `run_sql` returned",
+        "with at most 5 columns",
         "`truncated` is true",
         "`row_count` is 0",
         "`permission_or_not_found`",
@@ -335,7 +337,7 @@ def test_orchestrator_relays_run_answers_whole() -> None:
         ),
         "every line, value and link, in the same order",
         "Do not put a headline, title or summary of your own above it",
-        "Never turn the block into a table or into prose",
+        "Keep the block as its lines, never turned into prose",
         "never drop its Workspace line",
     ):
         assert phrase in section, phrase

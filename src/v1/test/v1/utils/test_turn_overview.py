@@ -34,6 +34,7 @@ from v1.core.middlewares import turn_overview
 from v1.core.middlewares.shared_context import CONTEXT_NAMESPACE
 from v1.core.middlewares.turn_overview import (
     OVERVIEW_NAMESPACE,
+    PROMPT,
     Node,
     TurnOverview,
     TurnOverviewMiddleware,
@@ -392,6 +393,58 @@ def test_the_same_thing_twice_in_a_row_is_one_stop() -> None:
     assert kept[1]["url"] == RUN_LINK and kept[1]["failed"] and kept[1]["detail"] == "Failed"
 
 
+def test_a_name_shared_across_systems_is_two_stops() -> None:
+    # The ADF activity and the Databricks run it started can share a name; merged,
+    # the map lost its Databricks side.
+    overview = TurnOverview(
+        nodes=[
+            _node("pl_orders_daily", type="Pipeline run", system="Data Factory"),
+            _node("RawLoad", type="Activity", system="Data Factory", failed=True, detail="Failed"),
+            _node("RawLoad", "databricks-agent", type="Notebook run", system="Databricks"),
+            _node("txn_load", "databricks-agent", type="Notebook", system="Databricks"),
+        ],
+    )
+    kept = _checked(overview)["nodes"]
+    assert [(node["label"], node["system"]) for node in kept] == [
+        ("pl_orders_daily", "Data Factory"),
+        ("RawLoad", "Data Factory"),
+        ("RawLoad", "Databricks"),
+        ("txn_load", "Databricks"),
+    ]
+    assert kept[1]["failed"] and not kept[2]["failed"]
+    assert "two stops, one in each" in PROMPT
+
+
+_GENERATED = "ADF_adf-sales_pl_orders_daily_RawLoad_5b0012a8-1c2d-4e5f-9a0b-123456789abc"
+
+
+def test_a_databricks_run_data_factory_named_is_shown_by_its_activity() -> None:
+    def labels(*nodes: Node) -> list[str]:
+        return [node["label"] for node in _checked(TurnOverview(nodes=list(nodes)))["nodes"]]
+
+    pipeline = _node("pl_orders_daily", type="Pipeline run", system="Data Factory")
+    activity = _node("RawLoad", type="Activity", system="Data Factory", failed=True)
+    run = {"agent": "databricks-agent", "type": "Notebook run", "system": "Databricks"}
+
+    # The name ends in the activity's stop, or follows the pipeline's; else it loses only
+    # its prefix and ID.
+    assert labels(pipeline, activity, _node(_GENERATED, **run)) == ["pl_orders_daily", "RawLoad", "RawLoad"]
+    assert labels(pipeline, _node(_GENERATED, **run)) == ["pl_orders_daily", "RawLoad"]
+    assert labels(_node("INC0004821"), _node(_GENERATED, **run)) == [
+        "INC0004821",
+        "adf-sales_pl_orders_daily_RawLoad",
+    ]
+    assert labels(pipeline, activity, _node("RawLoad_5b0012a8-1c2d-4e5f-9a0b-123456789abc", **run)) == [
+        "pl_orders_daily",
+        "RawLoad",
+        "RawLoad",
+    ]
+    # Any other name ending in an ID is the thing's own.
+    own = "tmp_5b0012a8-1c2d-4e5f-9a0b-123456789abc"
+    assert labels(pipeline, _node(own, **run)) == ["pl_orders_daily", own]
+    assert "named after its notebook" in PROMPT and "ADF_ then the factory" in PROMPT
+
+
 def test_fewer_than_two_nodes_is_saved_as_failed() -> None:
     for nodes in ([], [_node("RawLoad")], [_node("RawLoad"), _node("INC0009999")]):
         _, store = _after_agent(_delegated(), _FakeModel(reply=TurnOverview(nodes=nodes)))
@@ -485,12 +538,12 @@ def test_wired_on_the_orchestrator_only_when_a_deployment_is_set() -> None:
     built = _built_with("gpt-5.2")
     kinds = [type(m).__name__ for m in built["middleware"]]
     assert kinds.count("TurnOverviewMiddleware") == 1
-    # After the summary, so its after_agent runs first and the overview starts before
-    # the summary is written; before Citations, whose after_agent runs before both.
-    summary, overview, citations = (
-        kinds.index(name) for name in ("AnswerSummaryMiddleware", "TurnOverviewMiddleware", "CitationsMiddleware")
+    # Before the summary, so its after_agent runs after the summary's and the two
+    # never call the deployment at once; Citations' after_agent runs before both.
+    overview, summary, citations = (
+        kinds.index(name) for name in ("TurnOverviewMiddleware", "AnswerSummaryMiddleware", "CitationsMiddleware")
     )
-    assert summary + 1 == overview == citations - 1
+    assert overview + 1 == summary == citations - 1
     for spec in built["subagents"]:
         assert not any(isinstance(m, TurnOverviewMiddleware) for m in spec["middleware"])
 

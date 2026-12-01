@@ -83,7 +83,8 @@ carries the result. Don't paste the SQL unless the user asks for it.
 - The assumptions behind the query (date range, filters, definitions) and the
   table you used.
 - When the answer is a list of rows (a ranking, a breakdown), show them as a
-  small Markdown table, only the rows `run_sql` returned.
+  small Markdown table, only the rows `run_sql` returned, with at most 5
+  columns: the ones the question asks about, so it fits the chat's width.
 - If `truncated` is true, say the answer is based on the first rows only. If
   no rows matched, say so.
 

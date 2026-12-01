@@ -28,6 +28,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import re
 from collections.abc import Coroutine, Mapping
 from typing import Any
 
@@ -58,17 +59,27 @@ PROMPT = (
     "the Databricks job run, the notebook; or a question, the runbook found). Each stop is "
     "the thing's name, what kind of thing it is, the system it lives in and where, the agent "
     "that handled it, and one short fact. A run is one stop, named after its pipeline or "
-    "job, never a second stop beside the pipeline or job itself; a long ID or path is never "
-    "a name when the thing has one. Stops are things the turn found, never the searches or "
+    "job, never a second stop beside the pipeline or job itself. A Databricks run that Data "
+    "Factory started has no job name of its own: it is one stop, named after its notebook "
+    "(the last part of the notebook's path), or after the activity that started it when the "
+    "turn does not name the notebook; never a second stop for the notebook, and never named "
+    "by its generated name (ADF_ then the factory, pipeline, activity and an ID), its job ID "
+    "or its run ID. An ID or a whole path is never a name when the thing has one. Stops are "
+    "things the turn found, never the searches or "
     "lookups it made: when a lookup finds nothing, the path ends at the last thing found, "
     "and nothing is marked failed for it. Mark failed only the stop where an error or "
     "failure actually happened, and give only that stop a detail: the error as the turn "
-    "states it.\n"
+    "states it. A step in one system that starts work in another is two stops, one in "
+    "each, even when both carry the same name (the ADF activity, then the Databricks run it "
+    "started).\n"
     "For example, ADF run 5b0012a8-1c2d-4e5f-9a0b-123456789abc of pipeline pl_orders in "
     "factory adf-sales failing in activity CopyRaw is two stops: {label: pl_orders, type: "
     "Pipeline run, system: Data Factory, place: adf-sales, note: 02:10-02:31 UTC, url: the "
     "run's link}, then {label: CopyRaw, type: Activity, system: Data Factory, place: "
-    "adf-sales, note: failed 2 of 2, failed: true, detail: the error}.\n"
+    "adf-sales, note: failed 2 of 2, failed: true, detail: the error}. Had CopyRaw been a "
+    "Databricks notebook activity whose run 7741 ran notebook /Shared/etl/02_load_txn, a "
+    "third stop follows: {label: 02_load_txn, type: Notebook run, system: Databricks, place: "
+    "the workspace, note: run 7741}.\n"
     "Use only what the turn says. Copy names, IDs and links exactly and whole; give a url "
     "only when that link appears in the turn, else leave it empty. Name agents by the ids "
     "listed under Agents. Plain text only: no Markdown, no citation markers such as [3]."
@@ -80,8 +91,9 @@ PROMPT = (
 class Node(BaseModel):
     label: str = Field(
         description="The thing's own name, copied whole as the turn writes it: a "
-        "pipeline, activity, job, notebook or table name; a run by its pipeline's name; an "
-        "ID only when it has no name; the last part of a path."
+        "pipeline, activity, job, notebook or table name; a run by its pipeline's or job's "
+        "name, a Databricks run Data Factory started by its notebook's; an ID only when it "
+        "has no name; the last part of a path."
     )
     type: str = Field(description="What kind of thing it is, one or two words ('Pipeline run').")
     system: str = Field(
@@ -198,6 +210,35 @@ def _digest(question: str, steps: list[dict[str, str]], answer: str) -> str:
 # -- what is kept ----------------------------------------------------------------------
 
 
+# The name Data Factory gives a Databricks run it starts:
+# ADF_<factory>_<pipeline>_<activity>_<activity run id>.
+_GUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_GENERATED_RUN = re.compile(rf"^(?P<adf>ADF_)?(?P<rest>.+?)_{_GUID}$", re.IGNORECASE)
+
+
+def _named(label: str, earlier: list[str]) -> str:
+    """``label``, or for a Databricks run named by the name Data Factory generated for
+    it, the activity that started it: the stop the name ends in, else what follows the
+    pipeline's stop in it, else the name without its prefix and ID. Any other name
+    ending in an ID is kept, unless what comes before the ID is a stop the map has."""
+
+    match = _GENERATED_RUN.match(label)
+    if not match:
+        return label
+    rest = match["rest"]
+    folded = rest.casefold()
+    for name in reversed(earlier):
+        if folded == name.casefold() or folded.endswith("_" + name.casefold()):
+            return name
+    if not match["adf"]:
+        return label
+    for name in reversed(earlier):
+        marker = "_" + name.casefold() + "_"
+        if marker in folded:
+            return rest[folded.rindex(marker) + len(marker) :]
+    return rest
+
+
 def _short(value: Any) -> str:
     return " ".join(str(value or "").split())[:_MAX_TEXT_CHARS]
 
@@ -224,7 +265,7 @@ def _checked(overview: TurnOverview, agents: set[str], turn_text: str) -> dict[s
     nodes: list[dict[str, Any]] = []
     for node in overview.nodes:
         kept = {
-            "label": _short(node.label),
+            "label": _named(_short(node.label), [stop["label"] for stop in nodes]),
             "type": _short(node.type),
             "system": _short(node.system),
             "place": _short(node.place),
@@ -238,8 +279,14 @@ def _checked(overview: TurnOverview, agents: set[str], turn_text: str) -> dict[s
         if not kept["label"] or not _known(kept, records):
             continue
         previous = nodes[-1] if nodes else None
-        if previous and previous["label"].casefold() == kept["label"].casefold():
-            # The same thing twice in a row is one stop.
+        if (
+            previous
+            and previous["label"].casefold() == kept["label"].casefold()
+            and previous["system"].casefold() == kept["system"].casefold()
+        ):
+            # The same thing twice in a row is one stop. A name shared across
+            # systems is two: the ADF activity RawLoad and the Databricks notebook
+            # run it started are where the turn crossed from one system to the next.
             previous["url"] = previous["url"] or kept["url"]
             previous["agent"] = previous["agent"] or kept["agent"]
             if kept["failed"] and not previous["failed"]:

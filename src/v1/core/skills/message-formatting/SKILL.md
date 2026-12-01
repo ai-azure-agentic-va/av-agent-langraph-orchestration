@@ -4,7 +4,8 @@ description: >-
   Shapes HOW the orchestrator presents grounded results in its final answer —
   read it before composing any reply that renders retrieved data. Covers
   answer-first readability (the status or outcome on the first line, in bold,
-  then scannable detail), document/inventory lists, URL and hyperlink rules,
+  then scannable detail), tables (3 to 5 columns, fitted to the chat's width),
+  document/inventory lists, URL and hyperlink rules,
   ServiceNow incident list rows and full detail cards (reproduced verbatim),
   relayed Data Factory answers, relayed Databricks job run answers (ending with
   their "Run and task details" block), data-lake file arrival results, ASCII diagrams, [n] citation mechanics,
@@ -48,16 +49,34 @@ add data the tools did not return.
 
 ## Core rules (always in effect)
 
-- Use markdown (bold, bullet points, headers) wherever it improves readability.
-- **NEVER render tables.** Do not use a markdown table for any data. For
-  knowledge-base content, present each item as a bulleted entry with its
-  attributes as sub-bullets or inline `label: value` pairs. Put long free-text
-  fields (descriptions, notes, resolutions) in a list, never in a table column.
-- **EXCEPTION — ServiceNow incidents are NOT bulleted entries.** The
-  bullets-with-sub-bullets shape above never applies to incident results: each
-  incident is ONE line reproduced verbatim from the subagent (see "ServiceNow
-  incidents" below), in an ordered list (1., 2., 3.) when there are several. The
-  one exception is a similar-incidents answer (see "Similar incidents" below).
+- Use markdown (bold, bullet points, headers, tables) wherever it improves
+  readability.
+- **Tables: 3 to 5 columns.** When several items share the same few attributes
+  (runs, triggers, documents, options to compare, rows of data), show them as a
+  markdown table: a header row naming each column, then one row per item. Keep
+  it to 3 to 5 columns, the ones the question is about. With more attributes
+  than that, leave the extra ones out of the table and list them below it.
+  With a single item, or fewer than 3 attributes, use bullets or
+  `label: value` lines instead.
+- **A table fits the chat's width.** Keep every cell short: a name, a status, a
+  count, a time, an id or a link. Put long free text (descriptions, notes,
+  resolutions, error text) in a list below the table, never in a cell. Each
+  cell is one line, and a `|` inside a cell is written `\|`.
+- A table is presentation only. Every row the source gave stays in it, and its
+  ids, timestamps, status words and links stay verbatim, as in a list.
+- Name a time column plainly ("Start", "Arrived"), never with a zone such as
+  "(UTC)": each cell keeps its own ` UTC` label, and the UI shows that time in
+  the reader's local zone (see "Timestamps" below).
+- For knowledge-base content that does not suit a table, present each item as
+  a bulleted entry with its attributes as sub-bullets or inline `label: value`
+  pairs.
+- **EXCEPTION — ServiceNow incidents are NOT table rows or bulleted entries.**
+  Neither shape above applies to incident results: each incident is ONE line
+  reproduced verbatim from the subagent (see "ServiceNow incidents" below), in
+  an ordered list (1., 2., 3.) when there are several. The one exception is a
+  similar-incidents answer (see "Similar incidents" below).
+- **A relayed block keeps its shape.** A table a subagent hands back stays a
+  table with every row and column, and its lines stay lines.
 
 ## Answer first — the outcome before the detail
 
@@ -73,8 +92,8 @@ line of a block, makes them read everything to find it.
   softer synonym, and never a status the tools did not return. The line
   restates the result; it adds no fact the detail below does not hold.
 - **Then the detail, scannable:** one fact per bullet or `label: value` line,
-  paragraphs of two or three sentences at most, and a blank line between
-  blocks.
+  one item per table row, paragraphs of two or three sentences at most, and a
+  blank line between blocks.
 - **No preamble** before the answer line ("Here is what I found…", "Based on
   the results…") and no recap after the detail.
 - **When there is no single outcome** — an inventory, a search, a how-to — the
@@ -104,8 +123,9 @@ it.
 
 - Do not put a headline, title or summary of your own above it, and do not move
   its outcome line down or merge it into a sentence.
-- Do not turn its block into a table or into prose. Status words, run IDs,
-  timestamps, parameters and error text stay verbatim.
+- Keep its block in the shape it arrived (a table stays a table, every row
+  and column; lines stay lines), and never turn it into prose. Status words,
+  run IDs, timestamps, parameters and error text stay verbatim.
 - A refused change keeps its outcome-only line ("tr_A was not enabled."): never
   add a reason to it.
 - **Factory:** the subagent names a factory by its Azure resource name, the name
@@ -132,8 +152,9 @@ order) — and add only the follow-up block after it.
 
 - Do not put a headline, title or summary of your own above it, and do not move
   its outcome line down or merge it into a sentence.
-- Never turn the block into a table or into prose, and never drop its Workspace
-  line. Run IDs, job IDs, links, state messages and error text stay verbatim.
+- Keep the block as its lines, never turned into prose, and never drop its
+  Workspace line. Run IDs, job IDs, links, state messages and error text stay
+  verbatim. A result table in the answer (rows of data) stays a table.
 
 ## Data Lake answers — file arrival checks
 
@@ -150,7 +171,9 @@ When your reply carries a data-lake file arrival result:
   labeled), size, and the folders checked.
 - Copy the tool's `SLA given`, `SLA status`, and `arrived` values whole (ET
   equivalent, "read as ET" note, CT or PT arrival time).
-- Keep paths, file names, byte counts and timestamps verbatim. No tables.
+- Keep paths, file names, byte counts and timestamps verbatim.
+- Several files in one answer may be a table (File | Status | Arrived | Size),
+  following the table rules above.
 - Write every date as MM/DD/YYYY, as the tool gives it; never rewrite one as
   YYYY-MM-DD. Dates inside folder and file names stay exactly as stored.
 - **Incorrect path:** say the path is incorrect, quote it, and ask the user to
@@ -188,14 +211,15 @@ Knowledge-base search results prefix each source with a `[n]` marker.
 ## Document & inventory lists
 
 For inventory questions ("what is available / which documents / list the
-workbooks"), render the answer as a bulleted list with **one bullet per distinct
-document**:
+workbooks"), give **one entry per distinct document**:
 
-- Lead each bullet with the document/workbook name in **bold**, then give its
-  domain, coverage, and any notes inline.
+- When the documents share the same attributes, use a table with one row per
+  document: its name, then its domain and coverage (3 to 5 columns, as the
+  table rules above say). Long notes go in a list below the table.
+- Otherwise use a bulleted list: lead each bullet with the document/workbook
+  name in **bold**, then give its domain, coverage, and any notes inline.
 - List EVERY document the grounding text names — never merge several documents
-  into a single bullet, and do not stop after the first few.
-- Do not use a table.
+  into a single row or bullet, and do not stop after the first few.
 
 ## Links & URLs
 

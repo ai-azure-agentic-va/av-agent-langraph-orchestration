@@ -63,7 +63,9 @@ _POINTER = re.compile(
 # A shorter answer reads at a glance: no summary, no call.
 _MIN_ANSWER_CHARS = 2000
 _MAX_QUESTION_CHARS = 2000
-_TIMEOUT_SECONDS = 10.0
+# The whole written summary, streamed as it comes. 10 s was short: a summary whose
+# call waited 10 s for its first byte under load was lost.
+_TIMEOUT_SECONDS = 30.0
 
 # The frontend's follow-up heading (agent-web-ui, components/thread/utils.ts). The
 # formatting skill makes its block the answer's last; the UI shows it as chips.

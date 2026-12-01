@@ -4388,6 +4388,33 @@ def test_get_trigger_states_does_not_require_expected_state() -> None:
         restore()
 
 
+def test_trigger_states_reach_the_model_as_a_table() -> None:
+    """Five columns fit the chat's width, so adf-agent's model reads the trigger
+    rows as a markdown table, a missing trigger's row included."""
+    from v1.core.middlewares.tool_markdown import as_markdown
+    from v1.test.v1.utils.test_tool_markdown import lines_stay_apart
+
+    client = _FakeClient(triggers={"TR_A": "Started", "TR_B": "Stopped"})
+    restore = _patch(_Settings({"fin": _FIN}), client)
+    try:
+        markdown = as_markdown(
+            _run(adf.get_trigger_states.ainvoke({"trigger_names": ["TR_A", "TR_B", "TR_GONE"]}))
+        )
+    finally:
+        restore()
+    lines_stay_apart(markdown)
+    lines = markdown.split("\n")
+    header = "| Trigger | Factory | ADF State | Business State | Starts pipeline(s) |"
+    at = lines.index(header)
+    assert lines[at + 1] == "| --- | --- | --- | --- | --- |"
+    rows = [line for line in lines[at + 2 :] if line.startswith("|")]
+    assert rows == [
+        "| TR_A | adf-fin | Started | Enabled | — |",
+        "| TR_B | adf-fin | Stopped | Disabled | — |",
+        "| TR_GONE | — | NOT FOUND | NOT FOUND | — |",
+    ], rows
+
+
 def test_manage_trigger_dry_run_is_non_mutating() -> None:
     client = _FakeClient(triggers={"TR_A": "Started"})
     restore = _patch(_Settings({"fin": _FIN}), client)

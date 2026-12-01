@@ -16,13 +16,17 @@ the tools it is given out as markdown, line for line:
 - every indented line is a bullet, nested by its indentation. A '•' or '- '
   marker becomes the bullet's, and a 'Label : value' field reads
   '**Label:** value';
-- a column-header row ('Trigger | Factory | Result') is a bold paragraph above
-  its rows, and a heading that ends in ':' over rows at its own indentation
-  (GROUP A, GROUP B) a plain one.
+- a column-header row of 3 to 5 columns ('Trigger | Factory | ADF State |
+  Business State | Starts pipeline(s)') with its rows right below it, each with
+  that many cells, is a markdown table: the width the chat shows without
+  scrolling sideways (the formatting skill's table rule);
+- a wider header, or one whose rows don't all match it, is a bold paragraph
+  above its rows, each row one bullet with its cells in order; a heading that
+  ends in ':' over rows at its own indentation (GROUP A, GROUP B) is a plain
+  paragraph.
 
-Never a markdown table: the orchestrator's prompt forbids tables in answers.
-Each row stays one bullet with its cells in order, so the copy check that puts
-back a slipped run ID or run date by line still finds them.
+Either way a row stays one line with its cells in order, so the copy check that
+puts back a slipped run ID or run date by line still finds them.
 
 It is **view-only**, like AdfResultKeepMiddleware: it calls
 ``handler(request.override(...))`` with patched copies, so the results in state,
@@ -57,6 +61,8 @@ _MORE_FIELDS = re.compile(r",[ \t]*[A-Za-z][\w ]{0,20}:[ \t]")
 # A column-header cell: a capitalised title, no name, date, id or link in it.
 _COLUMN = re.compile(r"[A-Z][A-Za-z0-9 ()/.]*")
 _CELL = " | "
+# The fewest and most columns laid out as a table; a wider block stays rows.
+_TABLE_COLUMNS = (3, 5)
 # A line that would open a heading, a quote or a list of its own, not text: the
 # backslash goes before the '#', '>' or marker, after a number's digits.
 _BLOCK_START = re.compile(r"(?:#|>|[*+-](?:\s|$))")
@@ -74,6 +80,51 @@ def _is_row(text: str) -> bool:
 def _is_column_header(text: str) -> bool:
     cells = text.split(_CELL)
     return len(cells) >= 3 and all(_COLUMN.fullmatch(cell.strip()) for cell in cells)
+
+
+def _is_table_line(line: str) -> bool:
+    """A markdown table's line, as :func:`_table` writes one."""
+
+    return len(line) > 1 and line.startswith("|") and line.endswith("|")
+
+
+def _cells(text: str) -> list[str]:
+    return [cell.strip() for cell in text.split(_CELL)]
+
+
+def _table_row(cells: list[str]) -> str:
+    # A '|' left inside a cell would end it early.
+    return "| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |"
+
+
+def _table(lines: list[str], index: int) -> tuple[list[str], int] | None:
+    """The column header at ``lines[index]`` and its rows as a markdown table,
+    with the index of the first line after them; ``None`` when they make none.
+
+    A table holds 3 to 5 columns, so it fits the chat without scrolling sideways.
+    Its rows are the unmarked lines right below the header, at its indentation,
+    and every one of them has the header's number of cells.
+    """
+
+    header = _cells(lines[index].strip())
+    if not _TABLE_COLUMNS[0] <= len(header) <= _TABLE_COLUMNS[1]:
+        return None
+    indent = _indent(lines[index])
+    rows: list[list[str]] = []
+    end = index + 1
+    while end < len(lines) and lines[end].strip() and _indent(lines[end]) == indent:
+        body = lines[end].strip()
+        if _MARKER.match(body) or not _is_row(body):
+            break
+        cells = _cells(body)
+        if len(cells) != len(header):
+            return None
+        rows.append(cells)
+        end += 1
+    if not rows:
+        return None
+    table = [_table_row(header), _table_row(["---"] * len(header))]
+    return table + [_table_row(row) for row in rows], end
 
 
 def _escaped(text: str) -> str:
@@ -97,21 +148,25 @@ def as_markdown(text: str) -> str:
     """``text``, a tool's plain-text block, laid out as markdown line for line.
 
     Every line keeps its words in its order; only markers, indentation, blank
-    lines and the bold around a label or column header change.
+    lines, table pipes and the bold around a label or column header change.
     """
 
     lines = [line.rstrip() for line in text.split("\n")]
     out: list[str] = []
     # The indentation of each open list level; empty outside a list.
     levels: list[int] = []
+    # Lines before this index were already laid out as a table's rows.
+    resume = 0
 
-    def paragraph(line: str) -> None:
+    def paragraph(*block: str) -> None:
         if out and out[-1]:
             out.append("")
-        out.extend([line, ""])
+        out.extend([*block, ""])
         levels.clear()
 
     for index, line in enumerate(lines):
+        if index < resume:
+            continue
         if not line.strip():
             if out and out[-1]:
                 out.append("")
@@ -124,6 +179,13 @@ def as_markdown(text: str) -> str:
         # The rows a column header or a group heading stands over sit at its own
         # indentation, right below it.
         heads_rows = bool(later) and _indent(later) == indent
+        if indent == 0 and _is_table_line(body):
+            # A table already laid out stays one block, so laying out twice is a no-op.
+            resume = index
+            while resume < len(lines) and _is_table_line(lines[resume]):
+                resume += 1
+            paragraph(*lines[index:resume])
+            continue
         if index == 0 or (indent == 0 and not marked):
             paragraph(_escaped(body))
             continue
@@ -132,7 +194,12 @@ def as_markdown(text: str) -> str:
             if _is_column_header(body) and not (
                 _indent(above) == indent and _is_row(above.strip())
             ):
-                paragraph(f"**{body}**")
+                table = _table(lines, index)
+                if table is None:
+                    paragraph(f"**{body}**")
+                else:
+                    rows, resume = table
+                    paragraph(*rows)
                 continue
             if body.endswith(":") and not _is_row(body):
                 paragraph(_escaped(body))
