@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 
+import anthropic
 import openai
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -39,7 +40,7 @@ _GENERIC_400_MESSAGE = (
 )
 
 
-def _is_content_filter(err: openai.BadRequestError) -> bool:
+def _is_content_filter(err: openai.BadRequestError | anthropic.BadRequestError) -> bool:
     """Whether a 400 is an Azure content-filter rejection (vs a generic bad request).
 
     The openai SDK does not always populate ``err.code``, so also scan the error
@@ -56,7 +57,7 @@ def _is_content_filter(err: openai.BadRequestError) -> bool:
     )
 
 
-def _graceful_response(err: openai.BadRequestError) -> ModelResponse:
+def _graceful_response(err: openai.BadRequestError | anthropic.BadRequestError) -> ModelResponse:
     if _is_content_filter(err):
         logger.info("ModelErrorGuard: content filter rejected the request; returning refusal")
         text = _CONTENT_FILTER_MESSAGE
@@ -96,13 +97,18 @@ def _is_content_filtered_completion(message: BaseMessage) -> bool:
     bubble — worse UX than the 400. Only a final answer (an ``AIMessage`` with no
     tool calls) and empty content qualifies, so a normal tool-calling turn (whose
     text is legitimately empty) is never touched.
+
+    Claude declining a request (HTTP 200, ``stop_reason == "refusal"``) counts too,
+    whatever the content: it can stop part-way, after some text or in a tool call.
     """
 
+    meta = getattr(message, "response_metadata", None) or {}
+    if isinstance(message, AIMessage) and meta.get("stop_reason") == "refusal":
+        return True
     if not isinstance(message, AIMessage) or message.tool_calls:
         return False
     if not _is_empty_content(message.content):
         return False
-    meta = getattr(message, "response_metadata", None) or {}
     if meta.get("finish_reason") == "content_filter":
         return True
     results = meta.get("content_filter_results")
@@ -125,7 +131,10 @@ def _guard_response(response: ModelResponse) -> ModelResponse:
             logger.info(
                 "ModelErrorGuard: content filter blanked the completion (200); returning refusal"
             )
-            new_result.append(message.model_copy(update={"content": _CONTENT_FILTER_MESSAGE}))
+            # No tool calls: a declined turn ends on the refusal.
+            new_result.append(
+                message.model_copy(update={"content": _CONTENT_FILTER_MESSAGE, "tool_calls": []})
+            )
             changed = True
         else:
             new_result.append(message)
@@ -150,7 +159,7 @@ class ModelErrorGuardMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         try:
             return _guard_response(handler(request))
-        except openai.BadRequestError as err:
+        except (openai.BadRequestError, anthropic.BadRequestError) as err:
             return _graceful_response(err)
 
     async def awrap_model_call(
@@ -160,5 +169,5 @@ class ModelErrorGuardMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         try:
             return _guard_response(await handler(request))
-        except openai.BadRequestError as err:
+        except (openai.BadRequestError, anthropic.BadRequestError) as err:
             return _graceful_response(err)

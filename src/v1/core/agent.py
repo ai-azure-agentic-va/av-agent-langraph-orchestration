@@ -5,7 +5,9 @@ import functools
 import logging
 import threading
 from typing import Annotated, Any, NotRequired
+from urllib.parse import urlparse
 
+import anthropic
 from deepagents import (
     DeepAgentState,
     GeneralPurposeSubagentProfile,
@@ -20,6 +22,8 @@ from langchain.agents.middleware.context_editing import (
     ClearToolUsesEdit,
     ContextEditingMiddleware,
 )
+from langchain_anthropic import ChatAnthropic
+from langchain_core.language_models import BaseChatModel
 from langchain_openai import AzureChatOpenAI
 from langgraph.errors import GraphBubbleUp
 
@@ -147,7 +151,109 @@ def _auth_kwargs() -> dict[str, Any]:
     return {"api_key": settings.api_key}
 
 
-def build_azure_chat_model() -> AzureChatOpenAI:
+# --- Claude in Azure AI Foundry (AI_LLM_PROVIDER=anthropic) --------------------
+# The efforts a Claude model takes. Any other value ("none", "minimal": gpt-5.x
+# only) runs it at medium: sent explicitly, as the model's own default differs
+# (high on Claude Sonnet 5.5, medium on Claude Opus 5.5).
+_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
+class FoundryChatAnthropic(ChatAnthropic):
+    """ChatAnthropic on a Claude deployment in an Azure AI Foundry resource, signed
+    in as AzureChatOpenAI is (``_auth_kwargs``: the managed identity's token, or the
+    resource key). ``model`` is the deployment's name."""
+
+    foundry_resource: str
+
+    def _foundry_params(self, credential: dict[str, Any]) -> dict[str, Any]:
+        # ChatAnthropic's retries, timeout and headers; Foundry's URL and sign-in. The
+        # URL is passed whole, not as `resource`: given neither, the SDK falls back to
+        # an ANTHROPIC_FOUNDRY_BASE_URL in the environment.
+        params = {k: v for k, v in self._client_params.items() if k not in ("api_key", "base_url")}
+        base_url = f"https://{self.foundry_resource}.services.ai.azure.com/anthropic/"
+        return {**params, **credential, "base_url": base_url}
+
+    @functools.cached_property
+    def _client(self) -> anthropic.AnthropicFoundry:
+        auth = _auth_kwargs()
+        credential = (
+            {"azure_ad_token_provider": auth["azure_ad_token_provider"]}
+            if "azure_ad_token_provider" in auth
+            else {"api_key": auth["api_key"]}
+        )
+        return anthropic.AnthropicFoundry(**self._foundry_params(credential))
+
+    @functools.cached_property
+    def _async_client(self) -> anthropic.AsyncAnthropicFoundry:
+        auth = _auth_kwargs()
+        credential = (
+            {"azure_ad_token_provider": auth["azure_ad_async_token_provider"]}
+            if "azure_ad_async_token_provider" in auth
+            else {"api_key": auth["api_key"]}
+        )
+        return anthropic.AsyncAnthropicFoundry(**self._foundry_params(credential))
+
+    def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
+        """The request, less earlier thinking blocks.
+
+        Claude ties each thinking block to the exact history before it, and this
+        backend rewrites that history in the model's view (ContextEditing clears old
+        tool results; the sliding-window floor and summarization drop messages). A
+        replayed block whose history changed can fail the call with a 400, and the
+        beta that would drop it instead is not confirmed on Foundry. Sending no
+        earlier thinking is always allowed, and keeps the cached prompt prefix stable.
+        """
+
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        for message in payload.get("messages", []):
+            content = message.get("content")
+            if message.get("role") != "assistant" or not isinstance(content, list):
+                continue
+            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)]
+            if kept:
+                message["content"] = kept
+        return payload
+
+
+def _claude(reasoning_effort: str | None) -> FoundryChatAnthropic:
+    """A client for the ANTHROPIC_MODEL deployment, in the Foundry resource behind
+    AZURE_OPENAI_ENDPOINT, on the Azure path's settings: ``reasoning_effort`` is the
+    caller's *_REASONING_EFFORT, the output cap AI_LLM_DEFAULT_MAX_TOKENS (Claude's
+    thinking counts against it), and no temperature (Claude rejects any)."""
+
+    resource = (urlparse(settings.endpoint or "").hostname or "").split(".")[0]
+    if not resource:
+        raise RuntimeError(
+            "AI_LLM_PROVIDER=anthropic needs AZURE_OPENAI_ENDPOINT: Claude is reached "
+            "on the same Azure AI Foundry resource."
+        )
+    effort = (reasoning_effort or "").strip().lower()
+    model = FoundryChatAnthropic(
+        model=settings.anthropic_model,
+        foundry_resource=resource,
+        max_tokens=settings.ai_llm_default_max_tokens,
+        effort=effort if effort in _CLAUDE_EFFORTS else "medium",
+        # The thinking's text is left out of the response: the UI never shows it.
+        thinking={"type": "adaptive", "display": "omitted"},
+    )
+    # Keep today's context budget (AI_LLM_MAX_INPUT_TOKENS, else 272k): deepagents
+    # summarizes at 85% of the profile's max_input_tokens, which is 1M for Claude.
+    budget = settings.ai_llm_max_input_tokens or _DEFAULT_MAX_INPUT_TOKENS
+    profile = {**(model.profile or {}), "max_input_tokens": budget}
+    return model.model_copy(update={"profile": profile})
+
+
+def build_azure_chat_model() -> BaseChatModel:
+    # The name predates Claude: with AI_LLM_PROVIDER=anthropic this builds Claude.
+    if settings.anthropic_enabled:
+        logger.info(
+            "Building ChatAnthropic model: %s, max_tokens: %s, reasoning_effort: %s",
+            settings.anthropic_model,
+            settings.ai_llm_default_max_tokens,
+            settings.ai_llm_reasoning_effort,
+        )
+        return _claude(settings.ai_llm_reasoning_effort)
     logger.info(
         "Building AzureChatOpenAI model with endpoint: %s, deployment: %s, api_version: %s, managed_identity: %s, max_tokens: %s, reasoning_effort: %s, temperature: %s",
         settings.endpoint,
@@ -200,12 +306,13 @@ def build_azure_chat_model() -> AzureChatOpenAI:
     return AzureChatOpenAI(**kwargs, **_auth_kwargs())
 
 
-_chat_model: AzureChatOpenAI | None = None
+_chat_model: BaseChatModel | None = None
 _chat_model_lock = threading.Lock()
 
 
-def get_azure_chat_model() -> AzureChatOpenAI:
-    """Return the process-wide ``AzureChatOpenAI`` singleton, building it once.
+def get_azure_chat_model() -> BaseChatModel:
+    """Return the process-wide chat model singleton (``AzureChatOpenAI``, or Claude
+    with AI_LLM_PROVIDER=anthropic), building it once.
 
     ``build_agent`` runs on every request, so constructing the model there spun
     up a new client (and a fresh HTTP connection pool) per request. The model is
@@ -222,10 +329,10 @@ def get_azure_chat_model() -> AzureChatOpenAI:
     return _chat_model
 
 
-_answer_summary_model: AzureChatOpenAI | None = None
+_answer_summary_model: BaseChatModel | None = None
 
 
-def get_answer_summary_model() -> AzureChatOpenAI:
+def get_answer_summary_model() -> BaseChatModel:
     """Return the model that writes the answer summary (AnswerSummaryMiddleware),
     building it once.
 
@@ -237,6 +344,8 @@ def get_answer_summary_model() -> AzureChatOpenAI:
     global _answer_summary_model
     if _answer_summary_model is None:
         with _chat_model_lock:
+            if _answer_summary_model is None and settings.anthropic_enabled:
+                _answer_summary_model = _claude(settings.answer_summary_reasoning_effort)
             if _answer_summary_model is None:
                 # Blank omits the param.
                 reasoning = (settings.answer_summary_reasoning_effort or "").strip() or None
@@ -251,16 +360,18 @@ def get_answer_summary_model() -> AzureChatOpenAI:
     return _answer_summary_model
 
 
-_turn_overview_model: AzureChatOpenAI | None = None
+_turn_overview_model: BaseChatModel | None = None
 
 
-def get_turn_overview_model() -> AzureChatOpenAI:
+def get_turn_overview_model() -> BaseChatModel:
     """Return the model that draws a turn's overview (TurnOverviewMiddleware),
     building it once. A client of its own, like the summary's; no temperature."""
 
     global _turn_overview_model
     if _turn_overview_model is None:
         with _chat_model_lock:
+            if _turn_overview_model is None and settings.anthropic_enabled:
+                _turn_overview_model = _claude(settings.turn_overview_reasoning_effort)
             if _turn_overview_model is None:
                 reasoning = (settings.turn_overview_reasoning_effort or "").strip() or None
                 _turn_overview_model = AzureChatOpenAI(
@@ -339,7 +450,7 @@ async def build_agent(config=None) -> Any:
 _DEFAULT_MAX_INPUT_TOKENS = 272000
 
 
-def _resolve_max_input_tokens(model: AzureChatOpenAI) -> int:
+def _resolve_max_input_tokens(model: BaseChatModel) -> int:
     """Absolute input-token budget for the sliding-window floor.
 
     Prefers the explicit ``AI_LLM_MAX_INPUT_TOKENS`` override, then the model's
@@ -544,7 +655,8 @@ def _build_agent_sync(checkpointer: Any, store: Any = None) -> Any:
 # middleware actually present at the DEPLOYED version. We deliberately keep
 # SummarizationMiddleware ENABLED (not listed) so long conversations and large tool
 # results compact instead of overflowing the model's context window.
-#   - AnthropicPromptCachingMiddleware: no-op for Azure OpenAI (Anthropic-only).
+#   - AnthropicPromptCachingMiddleware: no-op for Azure OpenAI (Anthropic-only);
+#     Claude's profile below keeps it.
 # PatchToolCallsMiddleware must also stay ENABLED (not listed). A run cut off
 # between a tool call and its result (Stop, a 429, a tool that raises) leaves an
 # AIMessage whose tool_calls have no ToolMessage, and Azure OpenAI then 400s every
@@ -564,9 +676,11 @@ _EXCLUDED_MIDDLEWARE = frozenset(
     }
 )
 
-# Provider key for the model :func:`build_azure_chat_model` returns:
-# ``AzureChatOpenAI`` resolves to ``"azure"`` (its LangSmith provider key).
-_HARNESS_PROFILE_KEYS = ("azure",)
+# Each provider :func:`build_azure_chat_model` can return, by its LangSmith provider
+# key, with what it excludes: ``AzureChatOpenAI`` is "azure"; ``ChatAnthropic`` is
+# "anthropic" and keeps AnthropicPromptCachingMiddleware, so the orchestrator and
+# every subagent cache their prompt prefix on Claude.
+_HARNESS_PROFILE_EXCLUSIONS = {"azure": _EXCLUDED_MIDDLEWARE, "anthropic": frozenset()}
 
 _harness_profiles_lock = threading.Lock()
 _harness_profiles_registered = False
@@ -588,13 +702,13 @@ def _ensure_harness_profiles_registered() -> None:
     with _harness_profiles_lock:
         if _harness_profiles_registered:
             return
-        profile = HarnessProfile(
-            excluded_middleware=_EXCLUDED_MIDDLEWARE,
-            # No general-purpose subagent: every delegation goes to a subagent
-            # this backend defines. With none configured, deepagents drops `task`.
-            general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-        )
-        for key in _HARNESS_PROFILE_KEYS:
+        for key, excluded in _HARNESS_PROFILE_EXCLUSIONS.items():
+            profile = HarnessProfile(
+                excluded_middleware=excluded,
+                # No general-purpose subagent: every delegation goes to a subagent
+                # this backend defines. With none configured, deepagents drops `task`.
+                general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+            )
             register_harness_profile(key, profile)
         _harness_profiles_registered = True
 

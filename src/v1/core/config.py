@@ -1,11 +1,22 @@
 
 from __future__ import annotations
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from pydantic import Field, AliasChoices, BeforeValidator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from v1.utils.helper import _split_csv
 StringList = Annotated[list[str], BeforeValidator(_split_csv), NoDecode]
+
+
+def _provider(value: Any) -> Any:
+    """Any case; blank is the default, azure_openai."""
+    if value is None or isinstance(value, str):
+        return (value or "").strip().lower() or "azure_openai"
+    return value
+
+
+# "azure_openai" or "anthropic"; anything else fails startup.
+LlmProvider = Annotated[Literal["azure_openai", "anthropic"], BeforeValidator(_provider)]
 
 class Settings(BaseSettings):
     """Runtime configuration for the demo backend."""
@@ -172,11 +183,26 @@ class Settings(BaseSettings):
     # Cap on the model's output (completion) tokens per call. Passed to the chat
     # client as `max_tokens`, which langchain-openai serialises as
     # `max_completion_tokens` — the field gpt-5 / reasoning deployments require.
+    # Claude's thinking counts against it too.
     ai_llm_default_max_tokens: int = Field(
-        default=10000, alias="AI_LLM_DEFAULT_MAX_TOKENS"
+        default=50000, alias="AI_LLM_DEFAULT_MAX_TOKENS"
     )
+    # Which model family answers the chat calls: "azure_openai" (the default) or
+    # "anthropic" (the Claude deployment ANTHROPIC_MODEL, in the same Azure AI Foundry
+    # resource as AZURE_OPENAI_ENDPOINT, signed in the same way: managed identity, or
+    # the resource key). The other model settings are shared: the *_REASONING_EFFORT
+    # values (a Claude model takes low/medium/high/xhigh/max; "none" runs it at
+    # medium),
+    # AI_LLM_DEFAULT_MAX_TOKENS and the summary/overview switches below.
+    # AI_LLM_DEFAULT_TEMPERATURE is never sent to Claude. Embeddings and Prompt
+    # Shields stay on the Azure OpenAI deployments.
+    ai_llm_provider: LlmProvider = Field(default="azure_openai", alias="AI_LLM_PROVIDER")
+    # The Claude deployment's name in that Foundry resource, for every chat call when
+    # AI_LLM_PROVIDER=anthropic.
+    anthropic_model: str = Field(default="claude-sonnet-5-5", alias="ANTHROPIC_MODEL")
     # The deployment that writes the short summary the UI shows first for a long
     # final answer (AnswerSummaryMiddleware). Blank or unset turns it off: no extra call.
+    # On Claude it is only the switch: the summary runs on the ANTHROPIC_MODEL deployment.
     answer_summary_deployment: str | None = Field(default=None, alias="ANSWER_SUMMARY_DEPLOYMENT")
     # Its reasoning effort: 'none' is reasoning off, as the orchestrator runs. No
     # temperature is ever sent with it (a reasoning gpt-5.x deployment 400s on any but
@@ -186,7 +212,8 @@ class Settings(BaseSettings):
     )
     # The deployment that draws the overview of a complex turn for the UI's View details
     # panel (TurnOverviewMiddleware), in the background after the run. Blank or unset
-    # turns it off: no call, no overview. Its reasoning effort as the summary's.
+    # turns it off: no call, no overview. Its reasoning effort as the summary's. On
+    # Claude it too is only the switch.
     turn_overview_deployment: str | None = Field(default=None, alias="TURN_OVERVIEW_DEPLOYMENT")
     turn_overview_reasoning_effort: str | None = Field(
         default="none", alias="TURN_OVERVIEW_REASONING_EFFORT"
@@ -539,6 +566,12 @@ class Settings(BaseSettings):
         """Whether DATABRICKS_WORKSPACE_MAPPING maps a workspace for the databricks-agent."""
 
         return bool(self.databricks_workspace_mapping)
+
+    @property
+    def anthropic_enabled(self) -> bool:
+        """Whether Claude (AI_LLM_PROVIDER=anthropic) answers the chat calls."""
+
+        return self.ai_llm_provider == "anthropic"
 
 
 @lru_cache

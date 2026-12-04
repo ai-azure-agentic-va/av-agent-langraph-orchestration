@@ -110,8 +110,9 @@ def _model() -> Any:
     from v1.core.agent import get_azure_chat_model
 
     # The reply is a list of up to 50 numbers (~600 tokens); the rest is headroom for a
-    # deployment that reasons first, so the list is never cut off mid-way.
-    return get_azure_chat_model().model_copy(update={"max_tokens": 2000})
+    # model that reasons first (Claude always does, and its thinking counts against the
+    # cap), so the list is never cut off mid-way.
+    return get_azure_chat_model().model_copy(update={"max_tokens": 8000})
 
 
 async def pick_similar(

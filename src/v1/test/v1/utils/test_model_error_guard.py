@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 
+import anthropic
 import httpx
 import openai
 from langchain.agents.middleware import ModelResponse
@@ -147,6 +148,34 @@ def test_sync_wrap_also_guards() -> None:
 
     out = mw.wrap_model_call(None, handler)
     assert out.result[0].content == m._CONTENT_FILTER_MESSAGE
+
+
+def test_claude_400_returns_graceful_message() -> None:
+    mw = m.ModelErrorGuardMiddleware()
+
+    async def handler(_req):
+        resp = httpx.Response(400, request=httpx.Request("POST", "https://x/v1/messages"))
+        body = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}
+        raise anthropic.BadRequestError("bad", response=resp, body=body)
+
+    out = asyncio.run(mw.awrap_model_call(None, handler))
+    assert out.result[0].content == m._GENERIC_400_MESSAGE
+
+
+def test_claude_refusal_becomes_refusal_and_ends_the_turn() -> None:
+    mw = m.ModelErrorGuardMiddleware()
+    declined = AIMessage(
+        content="Here is how you",
+        tool_calls=[{"name": "ai_search_tool", "args": {}, "id": "call_1"}],
+        response_metadata={"stop_reason": "refusal"},
+    )
+
+    async def handler(_req):
+        return ModelResponse(result=[declined], structured_response=None)
+
+    message = asyncio.run(mw.awrap_model_call(None, handler)).result[0]
+    assert message.content == m._CONTENT_FILTER_MESSAGE, "partial text must not stay"
+    assert message.tool_calls == [], "a declined turn must not run its tool call"
 
 
 def _main() -> int:

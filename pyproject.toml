@@ -1,6 +1,6 @@
 [project]
 name = "deepagent-copilotkit-agui-backend"
-version = "3.10.0"
+version = "3.11.0"
 description = "FastAPI + LangGraph DeepAgent + CopilotKit AG-UI + Postgres checkpointer demo"
 requires-python = ">=3.11"
 dependencies = [
@@ -51,6 +51,12 @@ dependencies = [
   # (was `{thread_id}.md`) — our recall prompt reads the path from the summary
   # message, so nothing here depends on the file name.
   "deepagents==0.7.18",
+  # Claude, for AI_LLM_PROVIDER=anthropic (v1.core.agent). deepagents already pulls
+  # both in, but only transitively, and the image installs from THIS file, not
+  # uv.lock, so unpinned they would float on every rebuild. 1.7.3 is the floor
+  # deepagents 0.7.18 requires; 0.121.0 is the SDK it resolves to.
+  "langchain-anthropic==1.7.3",
+  "anthropic==0.121.0",
   # Backs the app's own AsyncPostgresSaver (src/v1/utils/checkpointer.py), used on the
   # local/CLI path. NOTE: in the deployed container this is NOT what serves
   # /threads/{id}/state or /history — the platform uses its own compiled checkpointer

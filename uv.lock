@@ -620,10 +620,11 @@ wheels = [
 
 [[package]]
 name = "deepagent-copilotkit-agui-backend"
-version = "3.10.0"
+version = "3.11.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "anthropic" },
     { name = "azure-identity" },
     { name = "azure-keyvault-secrets" },
     { name = "azure-mgmt-datafactory" },
@@ -635,6 +636,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "langchain" },
+    { name = "langchain-anthropic" },
     { name = "langchain-core" },
     { name = "langchain-openai" },
     { name = "langgraph" },
@@ -657,6 +659,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = "==3.14.3" },
+    { name = "anthropic", specifier = "==0.121.0" },
     { name = "azure-identity", specifier = "==1.25.3" },
     { name = "azure-keyvault-secrets", specifier = "==4.11.0" },
     { name = "azure-mgmt-datafactory", specifier = "==9.2.0" },
@@ -668,6 +671,7 @@ requires-dist = [
     { name = "fastapi", specifier = "==0.136.3" },
     { name = "httpx", specifier = "==0.28.1" },
     { name = "langchain", specifier = "==1.4.2" },
+    { name = "langchain-anthropic", specifier = "==1.7.3" },
     { name = "langchain-core", specifier = "==1.6.4" },
     { name = "langchain-openai", specifier = "==1.4.3" },
     { name = "langgraph", specifier = "==1.2.11" },
