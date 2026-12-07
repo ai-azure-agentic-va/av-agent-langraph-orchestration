@@ -16,11 +16,16 @@ DATABRICKS_SUBAGENT_DESCRIPTION = (
     "name or ID, or a run ID or run link from any of the user's Databricks workspaces "
     "(pass them exactly as given, and name a workspace for a run only when the user did: "
     "never add the chat's Databricks workspace, since it finds the run's workspace "
-    "itself), and returns the failed runs and their causes. It also "
+    "itself), and returns the failed runs and their causes. It also finds and explains the "
+    "Databricks run that an Azure Data Factory pipeline's Databricks activity started, given "
+    "the factory, pipeline and activity names and when the activity ran: use it when a ticket "
+    "or a Data Factory answer names such a failed activity and Data Factory no longer has the "
+    "run (it keeps runs about 45 days; Databricks keeps them longer), and pass those names and "
+    "times exactly. It also "
     "answers which Databricks workspaces the user can use, and how to switch the chat's "
     "Databricks workspace. Databricks tables, their data, job runs and workspaces are in "
     "scope: never refuse them as out of scope. Never invent a table, job or run ID. It "
-    "does not cover Azure Data Factory pipelines, even ones that run Databricks "
+    "does not otherwise cover Azure Data Factory pipelines, even ones that run Databricks "
     "notebooks, a Databricks incident or ticket, or whether a file landed in the data "
     "lake. Relay its answer faithfully, with run IDs, run links and error lines "
     "verbatim, and a run explanation's \"Run and task details\" block exactly as the "
@@ -89,8 +94,13 @@ carries the result. Don't paste the SQL unless the user asks for it.
   no rows matched, say so.
 
 Job tools:
-- find_failed_runs(job): lists a job's recent failed runs, given its numeric
-  job ID or its exact name.
+- find_failed_runs(job, started_after?, started_before?): lists a job's recent
+  failed runs, given its numeric job ID or its exact name. A run that an Azure
+  Data Factory pipeline's Databricks activity started belongs to no job: for
+  one, pass `job` as ADF_<factory>_<pipeline>_<activity>, the names exactly as
+  the task gives them, with `started_after` and `started_before` (ISO 8601 UTC)
+  from an hour before to an hour after the times the task gives. It lists the
+  failed runs Data Factory started under that name.
 - explain_run(run, workspace?): explains one run, given a run link or the
   numeric run ID from any of the user's workspaces. It finds the run's
   workspace itself. Pass `workspace` (a workspace name) only when the user's
@@ -103,6 +113,10 @@ Job questions:
 - Use `find_failed_runs` when the user names a job (name or ID) but not a run,
   and `explain_run` when they give a run ID or run link, or pick a run from
   `find_failed_runs`.
+- When the task names a Data Factory pipeline's Databricks activity (its
+  factory, pipeline and activity, and when it ran) rather than a job or a run,
+  find its runs with `find_failed_runs` as above, then `explain_run` the failed
+  runs it returns. A notebook's name is not a job name.
 - Explain a failure only from what `explain_run` returns. State the cause in
   plain words, quote only the key error line and suggest a fix. Never guess a
   cause the output does not show.

@@ -72,12 +72,27 @@ MAX_RUNS_SCANNED = 100
 MAX_NAME_MATCHES = 20
 MAX_STATE_MESSAGE_CHARS = 300
 MAX_JOB_TEXT_CHARS = 200
+# A Databricks activity in an Azure Data Factory pipeline submits a one-time run, which no saved
+# job lists; Data Factory names it (and its task) ADF_<factory>_<pipeline>_<activity>_<id>.
+ADF_RUN_PREFIX = "ADF_"
+# All of a window's runs are listed to find those, so a wide window is cut off here.
+MAX_ADF_RUNS_SCANNED = 500
+# Without a window, the last this many days (Databricks keeps runs about 60 days).
+ADF_DEFAULT_WINDOW_DAYS = 60
 
 ADF_HINT = (
     "If this run was started by an Azure Data Factory pipeline, ask about the pipeline instead."
 )
 RUN_NOT_FOUND = f"Run not found, or this assistant doesn't have access to it. {ADF_HINT}"
 JOB_NOT_FOUND = "Job not found, or this assistant doesn't have access to it."
+ADF_RUNS_NOT_FOUND = (
+    "No run that Azure Data Factory started under that name was found in that time window, "
+    "or this assistant doesn't have access to it."
+)
+BAD_WINDOW = (
+    "Give started_after and started_before as ISO 8601 times (e.g. 2026-03-02T14:00:00Z), "
+    "started_after the earlier."
+)
 BAD_RUN_REF = "Give a run link from this workspace, or the numeric run ID."
 # The chat's explain_run searches all the user's workspaces, so no "from this workspace".
 CHAT_BAD_RUN_REF = "Give a run link or the numeric run ID."
@@ -106,7 +121,12 @@ READING_OUTPUT = "Reading run output…"
 FIND_DESCRIPTION = (
     f"List the last {MAX_FAILED_RUNS} failed runs of a Databricks job, given its numeric job ID "
     "or its exact name. Returns run IDs to pass to explain_run. If several jobs share the name, "
-    "ask the user which one they mean."
+    "ask the user which one they mean. "
+    "A run that an Azure Data Factory pipeline's Databricks activity started belongs to no job "
+    "you can name: Data Factory names it ADF_<factory>_<pipeline>_<activity>_<id>. For one, "
+    "pass job as ADF_<factory>_<pipeline>_<activity>, the names exactly as given, and "
+    "started_after/started_before (ISO 8601 UTC) around when that activity ran; it lists the "
+    "failed runs started under that name in that window."
 )
 EXPLAIN_DESCRIPTION = (
     "Explain one Databricks job run, given a run link or the numeric run ID from any of the "
@@ -329,13 +349,90 @@ def _task_content(r: TaskReport, iteration: int | None) -> dict[str, Any]:
 # find_failed_runs
 
 
-async def find_failed_runs(client: JobsClient, job: str) -> str:
-    """The job's last MAX_FAILED_RUNS failed runs, given its ID or exact name."""
+async def find_failed_runs(
+    client: JobsClient,
+    job: str,
+    started_after: str | None = None,
+    started_before: str | None = None,
+    *,
+    now: int | None = None,
+) -> str:
+    """The job's last MAX_FAILED_RUNS failed runs, given its ID or exact name; for a name
+    starting ADF_, the failed runs Data Factory started under it in the window."""
     try:
+        if job.strip()[: len(ADF_RUN_PREFIX)].upper() == ADF_RUN_PREFIX:
+            return await _find_adf_runs(client, job.strip(), started_after, started_before, now)
         return await _find_failed_runs(client, job)
     except Exception as exc:  # noqa: BLE001 - a lookup never fails the tool
         logger.warning("jobs_api_failed job_id=%s %s", parse_job_id(job), failure_fields(exc))
         return _failed(exc)
+
+
+def _epoch_ms(value: str) -> int:
+    """An ISO 8601 time as epoch milliseconds; a time without a zone is UTC."""
+    moment = datetime.fromisoformat(value.strip())
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return int(moment.timestamp() * 1000)
+
+
+def _window(
+    started_after: str | None, started_before: str | None, now: int
+) -> tuple[int, int] | None:
+    """The window in epoch milliseconds, or None when a bound is unreadable or out of order.
+    Unset bounds default to now and ADF_DEFAULT_WINDOW_DAYS before the end."""
+    try:
+        end = _epoch_ms(started_before) if started_before else now
+        start = (
+            _epoch_ms(started_after)
+            if started_after
+            else end - ADF_DEFAULT_WINDOW_DAYS * 86_400_000
+        )
+    except ValueError:
+        return None
+    return (start, end) if start < end else None
+
+
+def _started_by(run: BaseRun, prefix: str) -> bool:
+    """Whether Data Factory started ``run`` under ``prefix``: the run's or a task's name is
+    ``prefix`` itself or ``prefix`` then ``_`` (the activity run ID follows)."""
+    wanted = prefix.casefold()
+    names = [run.run_name or "", *(task.task_key or "" for task in run.tasks or [])]
+    return any(n.casefold() == wanted or n.casefold().startswith(wanted + "_") for n in names)
+
+
+async def _find_adf_runs(
+    client: JobsClient,
+    prefix: str,
+    started_after: str | None,
+    started_before: str | None,
+    now: int | None,
+) -> str:
+    window = _window(started_after, started_before, now if now is not None else _now_ms())
+    if window is None:
+        return _message("rejected", BAD_WINDOW)
+    start, end = window
+    runs = await client.list_runs_started_between(start, end, limit=MAX_ADF_RUNS_SCANNED)
+    matched = sorted(
+        (r for r in runs if _started_by(r, prefix)), key=lambda r: r.start_time or 0, reverse=True
+    )
+    failed = [r for r in matched if run_phase(r.state) == "failed"][:MAX_FAILED_RUNS]
+    logger.info(
+        "adf_runs_listed scanned=%s matched=%s failed=%s", len(runs), len(matched), len(failed)
+    )
+    if not matched:
+        return _message("not_found", ADF_RUNS_NOT_FOUND)
+    return _dump(
+        {
+            "status": "completed",
+            "adf_run_name": _cap(prefix),
+            "started_after": iso_time(start),
+            "started_before": iso_time(end),
+            "runs_found": len(matched),
+            "failed_runs": [_run_summary(r) for r in failed],
+            "note": NOTEBOOK_OUTPUT_NOTE,
+        }
+    )
 
 
 async def _find_failed_runs(client: JobsClient, job: str) -> str:
@@ -574,9 +671,14 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
         return _dump({"status": "not_found", "message": RUN_NOT_FOUND, **where})
 
     @tool(FIND_FAILED_RUNS, description=FIND_DESCRIPTION)
-    async def find_failed_runs_tool(job: str) -> str:
+    async def find_failed_runs_tool(
+        job: str, started_after: str | None = None, started_before: str | None = None
+    ) -> str:
         return await call(
-            FIND_FAILED_RUNS, READING_RUNS, lambda c: find_failed_runs(c, job), f"job={job}"
+            FIND_FAILED_RUNS,
+            READING_RUNS,
+            lambda c: find_failed_runs(c, job, started_after, started_before),
+            f"job={job}",
         )
 
     @tool(EXPLAIN_RUN, description=EXPLAIN_DESCRIPTION)

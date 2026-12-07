@@ -39,6 +39,8 @@ class FakeJobsClient:
         self.outputs: dict[int, RunOutput | Exception] = {}
         self.job_runs: dict[int, list[BaseRun]] = {}
         self.workflow_runs: list[BaseRun] = []
+        # Every completed run in the workspace, whatever started it.
+        self.started_runs: list[BaseRun] = []
         self.names: dict[int, str] = {}
         self.calls: list[tuple[str, Any]] = []
         self.fail: dict[str, Exception] = {}
@@ -66,6 +68,13 @@ class FakeJobsClient:
     async def list_workflow_runs(self, start_ms: int, end_ms: int, *, limit: int) -> list[BaseRun]:
         self._record("list_workflow_runs", (start_ms, end_ms))
         in_window = [r for r in self.workflow_runs if start_ms <= (r.start_time or 0) <= end_ms]
+        return in_window[:limit]
+
+    async def list_runs_started_between(
+        self, start_ms: int, end_ms: int, *, limit: int
+    ) -> list[BaseRun]:
+        self._record("list_runs_started_between", (start_ms, end_ms, limit))
+        in_window = [r for r in self.started_runs if start_ms <= (r.start_time or 0) <= end_ms]
         return in_window[:limit]
 
     async def job_name(self, job_id: int) -> str | None:

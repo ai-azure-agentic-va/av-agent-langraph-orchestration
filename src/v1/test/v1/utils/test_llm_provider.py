@@ -104,8 +104,12 @@ def test_claude_chat_model_on_the_shared_settings() -> None:
     assert payload["max_tokens"] == 50000
     assert _effort(payload) == "medium", "'none' is medium, whatever the model's default"
     assert "temperature" not in payload, "Claude 400s on any temperature"
-    assert payload["thinking"] == {"type": "adaptive", "display": "omitted"}
-    assert not payload.get("betas"), "no beta: Foundry confirms none we need"
+    assert payload["thinking"] == {
+        "type": "adaptive",
+        "display": "omitted",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+    assert payload["betas"] == ["thinking-binding-controls-2026-08-01"]
     # Summarization keeps today's budget instead of 85% of Claude's 1M window.
     assert model.profile["max_input_tokens"] == agent_mod._DEFAULT_MAX_INPUT_TOKENS
 
@@ -142,6 +146,8 @@ def test_foundry_client_signs_in_like_azure_openai() -> None:
         assert isinstance(async_, anthropic.AsyncAnthropicFoundry)
         for client in (sync, async_):
             assert str(client.base_url) == "https://my-foundry.services.ai.azure.com/anthropic/"
+            # A call Foundry never answers times out and is retried; it doesn't hang.
+            assert client.timeout == 120.0 and client.max_retries == 2
         for client, token in ((sync, "mi-token"), (async_, "mi-token-async")):
             headers = _headers(client)
             assert headers.get("Authorization") == f"Bearer {token}"
@@ -167,7 +173,10 @@ def test_missing_endpoint_fails_the_build() -> None:
             raise AssertionError("built a Claude client with no Foundry resource")
 
 
-def test_earlier_thinking_is_never_sent() -> None:
+def test_earlier_thinking_is_sent_back() -> None:
+    # Claude's reasoning between tool calls lives in these blocks. Sent back, it carries over;
+    # one whose history this backend later rewrote is dropped by the API (drop_block), not
+    # failed. Checked on Foundry: 200, input_transformations thinking_dropped.
     thinking = {"type": "thinking", "thinking": "", "signature": "sig"}
     history = [
         HumanMessage("q1"),
@@ -187,8 +196,8 @@ def test_earlier_thinking_is_never_sent() -> None:
         if message["role"] == "assistant"
         for block in message["content"]
     ]
-    assert blocks and not any(b.get("type") == "thinking" for b in blocks)
-    assert {b["type"] for b in blocks} == {"text", "tool_use"}, "text and tool calls stay"
+    assert [b["type"] for b in blocks] == ["thinking", "text", "thinking", "tool_use"]
+    assert all(b["signature"] == "sig" for b in blocks if b["type"] == "thinking")
 
 
 def test_summary_and_overview_use_anthropic_model_and_their_efforts() -> None:

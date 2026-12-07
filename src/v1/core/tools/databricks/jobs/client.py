@@ -88,6 +88,23 @@ class JobsClient:
             )
         )
 
+    async def list_runs_started_between(
+        self, start_ms: int, end_ms: int, *, limit: int
+    ) -> list[BaseRun]:
+        # Every completed run that started in the window, whatever started it: an Azure Data
+        # Factory Databricks activity submits a one-time run, which no saved job lists.
+        return await self._call(
+            lambda: _first(
+                self._jobs.list_runs(
+                    start_time_from=start_ms,
+                    start_time_to=end_ms,
+                    completed_only=True,
+                    expand_tasks=True,
+                ),
+                limit,
+            )
+        )
+
     async def job_name(self, job_id: int) -> str | None:
         job = await self._call_or_none(lambda: self._jobs.get(job_id))
         return job.settings.name if job and job.settings else None

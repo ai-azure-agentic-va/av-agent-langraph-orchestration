@@ -76,6 +76,22 @@ def _delegated(answer: str = ANSWER) -> list[Any]:
     ]
 
 
+def _with_databricks() -> list[Any]:
+    """``_delegated``, with the Databricks agent explaining the run RawLoad started."""
+
+    *work, answer = _delegated()
+    return [
+        *work,
+        AIMessage(
+            "",
+            id="a3",
+            tool_calls=[_call("c4", "task", subagent_type="databricks-agent", description="Explain RawLoad's run")],
+        ),
+        ToolMessage("Run 7741 of notebook txn_load failed: CUST_ID missing", tool_call_id="c4"),
+        answer,
+    ]
+
+
 def _node(label: str, agent: str = "adf-agent", **fields: Any) -> Node:
     return Node(
         label=label,
@@ -255,8 +271,14 @@ def test_three_work_steps_or_a_long_answer_is_enough() -> None:
         AIMessage("Short answer.", id="final"),
     ]
     long = [HumanMessage(QUESTION), AIMessage(LONG, id="final")]
+    found = TurnOverview(
+        nodes=[
+            _node("Retention policy", "orchestrator", type="Document", system="Knowledge base"),
+            _node("Archive runbook", "orchestrator", type="Document", system="Knowledge base"),
+        ]
+    )
     for messages in (three, long):
-        update, store = _after_agent(messages, _FakeModel())
+        update, store = _after_agent(messages, _FakeModel(reply=found))
         assert update["messages"][0].additional_kwargs["overview"] is True
         assert _saved(store)["status"] == "ready"
 
@@ -331,8 +353,8 @@ def test_a_store_that_fails_leaves_the_answer_unflagged() -> None:
 # -- what is kept ----------------------------------------------------------------------
 
 
-def _checked(overview: TurnOverview) -> dict[str, Any] | None:
-    update, store = _after_agent(_delegated(), _FakeModel(reply=overview))
+def _checked(overview: TurnOverview, messages: list[Any] | None = None) -> dict[str, Any] | None:
+    update, store = _after_agent(messages or _delegated(), _FakeModel(reply=overview))
     saved = _saved(store)
     return saved.get("overview")
 
@@ -354,6 +376,33 @@ def test_an_agent_that_did_not_run_is_not_named() -> None:
     )
     kept = _checked(overview)["nodes"]
     assert [node["agent"] for node in kept] == ["", "orchestrator", "adf-agent"]
+
+
+def test_a_systems_stop_is_its_agents_and_only_when_that_agent_ran() -> None:
+    # A ticket whose ADF run had expired: the only source of the pipeline,
+    # activity and notebook was the ticket. The model drew a Databricks stop no Databricks
+    # lookup backed, and credited every stop to the ServiceNow agent.
+    overview = TurnOverview(
+        nodes=[
+            _node("INC0004821", "servicenow-ticket-agent", type="Incident", system="ServiceNow"),
+            _node("pl_orders_daily", "servicenow-ticket-agent", type="Pipeline run", system="Data Factory"),
+            _node("RawLoad", "servicenow-ticket-agent", type="Activity", system="data factory", failed=True),
+            _node("txn_load", "servicenow-ticket-agent", type="Notebook run", system="Databricks"),
+        ],
+    )
+    kept = _checked(overview)["nodes"]
+    assert [(node["label"], node["agent"]) for node in kept] == [
+        ("INC0004821", "servicenow-ticket-agent"),
+        ("pl_orders_daily", "adf-agent"),
+        ("RawLoad", "adf-agent"),
+    ], "no Databricks stop without a Databricks lookup; ADF's stops are ADF's"
+    with_databricks = _checked(overview, _with_databricks())["nodes"]
+    assert [(node["label"], node["agent"]) for node in with_databricks][-1] == ("txn_load", "databricks-agent")
+    # A system no single agent owns keeps the model's (running) agent.
+    other = TurnOverview(
+        nodes=[_node("Runbook", "orchestrator", system="Knowledge base"), _node("RawLoad", system="Data Factory")],
+    )
+    assert [node["agent"] for node in _checked(other)["nodes"]] == ["orchestrator", "adf-agent"]
 
 
 def test_a_stop_naming_a_record_the_turn_does_not_have_goes() -> None:
@@ -404,7 +453,7 @@ def test_a_name_shared_across_systems_is_two_stops() -> None:
             _node("txn_load", "databricks-agent", type="Notebook", system="Databricks"),
         ],
     )
-    kept = _checked(overview)["nodes"]
+    kept = _checked(overview, _with_databricks())["nodes"]
     assert [(node["label"], node["system"]) for node in kept] == [
         ("pl_orders_daily", "Data Factory"),
         ("RawLoad", "Data Factory"),
@@ -420,7 +469,8 @@ _GENERATED = "ADF_adf-sales_pl_orders_daily_RawLoad_5b0012a8-1c2d-4e5f-9a0b-1234
 
 def test_a_databricks_run_data_factory_named_is_shown_by_its_activity() -> None:
     def labels(*nodes: Node) -> list[str]:
-        return [node["label"] for node in _checked(TurnOverview(nodes=list(nodes)))["nodes"]]
+        overview = TurnOverview(nodes=list(nodes))
+        return [node["label"] for node in _checked(overview, _with_databricks())["nodes"]]
 
     pipeline = _node("pl_orders_daily", type="Pipeline run", system="Data Factory")
     activity = _node("RawLoad", type="Activity", system="Data Factory", failed=True)

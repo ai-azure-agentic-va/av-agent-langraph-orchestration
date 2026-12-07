@@ -146,6 +146,14 @@ _MAX_NODES = 6
 _MAX_TEXT_CHARS = 300
 
 _ORCHESTRATOR = "orchestrator"
+# The agent whose lookups reach each system, by the system name the overview gives a stop.
+# The model credits a stop to whichever agent's text it read it in, so this sets it.
+_SYSTEM_AGENTS = {
+    "servicenow": "servicenow-ticket-agent",
+    "data factory": "adf-agent",
+    "databricks": "databricks-agent",
+    "data lake": "adls-agent",
+}
 
 
 def _this_turn(messages: list[Any]) -> list[Any]:
@@ -255,23 +263,34 @@ def _known(value: Any, records: set[str]) -> bool:
     return all(record.upper() in records for record in _RECORD_ID.findall(text))
 
 
+def _system_agent(system: str) -> str | None:
+    """The agent whose lookups reach ``system``, or None for one no single agent owns."""
+    return _SYSTEM_AGENTS.get(system.strip().casefold())
+
+
 def _checked(overview: TurnOverview, agents: set[str], turn_text: str) -> dict[str, Any] | None:
     """``overview`` as the UI gets it: links the turn has, agents that ran, stops naming
-    only records the turn has, texts short, a detail only where it failed; None when
-    fewer than two stops are left."""
+    only records the turn has, a stop in an agent's system only when that agent ran (and
+    credited to it), texts short, a detail only where it failed; None when fewer than two
+    stops are left."""
 
     links = _links(turn_text)
     records = {record.upper() for record in _RECORD_ID.findall(turn_text)}
     nodes: list[dict[str, Any]] = []
     for node in overview.nodes:
+        owner = _system_agent(node.system)
+        if owner is not None and owner not in agents:
+            # Only another record mentions it (a ticket naming the Databricks notebook its
+            # failure ran): nothing looked in that system, so it is not a stop.
+            continue
         kept = {
             "label": _named(_short(node.label), [stop["label"] for stop in nodes]),
             "type": _short(node.type),
             "system": _short(node.system),
             "place": _short(node.place),
             "note": _short(node.note),
-            # An agent that did not run is not named.
-            "agent": node.agent if node.agent in agents else "",
+            # A system's stop is its agent's; an agent that did not run is not named.
+            "agent": owner or (node.agent if node.agent in agents else ""),
             "detail": _short(node.detail) if node.failed else "",
             "url": _url(node.url, links),
             "failed": node.failed,

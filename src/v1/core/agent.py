@@ -156,7 +156,19 @@ def _auth_kwargs() -> dict[str, Any]:
 # only) runs it at medium: sent explicitly, as the model's own default differs
 # (high on Claude Sonnet 5.5, medium on Claude Opus 5.5).
 _CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
-_THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
+# Claude ties each thinking block to the exact history before it, and this backend
+# rewrites that history in the model's view (ContextEditing clears old tool results; the
+# sliding-window floor and summarization drop messages). With this beta and
+# block_binding "drop_block", the API drops a block whose history changed instead of
+# failing the call, so every other block is sent back and Claude keeps its reasoning
+# between tool calls and turns.
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+# Seconds one Claude call may take before the SDK gives up and retries it (twice, its
+# default). ChatAnthropic's own default is no timeout at all, so a call Foundry never
+# answers held the turn until the user stopped it. Calls mostly come back whole rather
+# than streamed, so this bounds the full answer: the longest seen on dev and stage was
+# 62 s (11k tokens written), the 99th percentile 21 s.
+_CLAUDE_TIMEOUT_S = 120.0
 
 
 class FoundryChatAnthropic(ChatAnthropic):
@@ -194,27 +206,6 @@ class FoundryChatAnthropic(ChatAnthropic):
         )
         return anthropic.AsyncAnthropicFoundry(**self._foundry_params(credential))
 
-    def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
-        """The request, less earlier thinking blocks.
-
-        Claude ties each thinking block to the exact history before it, and this
-        backend rewrites that history in the model's view (ContextEditing clears old
-        tool results; the sliding-window floor and summarization drop messages). A
-        replayed block whose history changed can fail the call with a 400, and the
-        beta that would drop it instead is not confirmed on Foundry. Sending no
-        earlier thinking is always allowed, and keeps the cached prompt prefix stable.
-        """
-
-        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        for message in payload.get("messages", []):
-            content = message.get("content")
-            if message.get("role") != "assistant" or not isinstance(content, list):
-                continue
-            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)]
-            if kept:
-                message["content"] = kept
-        return payload
-
 
 def _claude(reasoning_effort: str | None) -> FoundryChatAnthropic:
     """A client for the ANTHROPIC_MODEL deployment, in the Foundry resource behind
@@ -233,9 +224,15 @@ def _claude(reasoning_effort: str | None) -> FoundryChatAnthropic:
         model=settings.anthropic_model,
         foundry_resource=resource,
         max_tokens=settings.ai_llm_default_max_tokens,
+        timeout=_CLAUDE_TIMEOUT_S,
         effort=effort if effort in _CLAUDE_EFFORTS else "medium",
         # The thinking's text is left out of the response: the UI never shows it.
-        thinking={"type": "adaptive", "display": "omitted"},
+        thinking={
+            "type": "adaptive",
+            "display": "omitted",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        },
+        betas=[_THINKING_BINDING_BETA],
     )
     # Keep today's context budget (AI_LLM_MAX_INPUT_TOKENS, else 272k): deepagents
     # summarizes at 85% of the profile's max_input_tokens, which is 1M for Claude.

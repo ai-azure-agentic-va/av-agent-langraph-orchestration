@@ -73,7 +73,12 @@ from v1.core.tools.databricks.jobs.locate import (
 from v1.core.tools.databricks.jobs.reports import OUTPUT_EXPIRED, OUTPUT_UNREADABLE
 from v1.core.tools.databricks.jobs.tools import (
     ACCESS_REFUSED,
+    ADF_DEFAULT_WINDOW_DAYS,
     ADF_HINT,
+    ADF_RUNS_NOT_FOUND,
+    BAD_WINDOW,
+    FIND_DESCRIPTION,
+    MAX_ADF_RUNS_SCANNED,
     BAD_RUN_REF,
     CHAT_BAD_RUN_REF,
     EXPLAIN_DESCRIPTION,
@@ -752,6 +757,99 @@ def test_find_logs_metadata_only() -> None:
     [entry] = events(logs, "job_runs_listed")
     assert fields(entry) == {"job_id": str(JOB), "failed": "1"}
     assert "Nightly" not in rendered(logs)
+
+
+# find_failed_runs for a run Data Factory started: a one-time run no saved job lists
+
+ADF_NAME = "ADF_adf-sales-dev_pl_orders_RawLoad"
+# 2026-03-02T14:00:00Z and an hour later, in epoch milliseconds.
+T0 = 1_772_460_000_000
+HOUR = 3_600_000
+
+
+def adf_run(run_id: int, *, start: int, result=RunResultState.FAILED, name=None, task=None) -> BaseRun:
+    return BaseRun(
+        run_id=run_id,
+        job_id=9_000 + run_id,  # each submitted run gets a job of its own
+        run_name=name,
+        start_time=start,
+        state=state(result, message="Workload failed, see run output for details"),
+        run_page_url=f"{HOST}/jobs/{9_000 + run_id}/runs/{run_id}",
+        tasks=[notebook(task or f"{ADF_NAME}_a1b2c3d4-0000-4000-8000-000000000001", run_id)],
+    )
+
+
+def find_adf(fake, job=ADF_NAME, after="2026-03-02T14:00:00Z", before="2026-03-02T15:00:00Z", now=NOW):
+    return json.loads(asyncio.run(find_failed_runs(fake, job, after, before, now=now)))
+
+
+def test_adf_name_finds_the_failed_runs_data_factory_started_in_the_window() -> None:
+    fake = FakeJobsClient()
+    fake.started_runs = [
+        adf_run(1, start=T0 + 10 * 60_000),  # matched on its task key
+        adf_run(2, start=T0 + 30 * 60_000, name=f"{ADF_NAME}_a1b2c3d4-0000-4000-8000-000000000002"),
+        adf_run(3, start=T0 + 40 * 60_000, result=RunResultState.SUCCESS),
+        adf_run(4, start=T0 + 20 * 60_000, task="ADF_adf-sales-dev_pl_orders_CopyRaw_x"),  # other activity
+        adf_run(5, start=T0 + 50 * 60_000, task="nightly"),  # not started by Data Factory
+        adf_run(7, start=T0 + 55 * 60_000, task=f"{ADF_NAME}2_x"),  # activity RawLoad2
+        adf_run(6, start=T0 + 3 * HOUR),  # outside the window
+    ]
+    out = find_adf(fake)
+    assert out["status"] == "completed" and out["note"] == NOTEBOOK_OUTPUT_NOTE
+    assert out["adf_run_name"] == ADF_NAME
+    assert out["started_after"] == "2026-03-02T14:00:00+00:00"
+    assert out["started_before"] == "2026-03-02T15:00:00+00:00"
+    assert out["runs_found"] == 3  # 1, 2 and the one that succeeded
+    assert [r["run_id"] for r in out["failed_runs"]] == [2, 1], "newest first, failed only"
+    assert out["failed_runs"][0]["run_url"] == f"{HOST}/jobs/9002/runs/2"
+    assert fake.calls == [("list_runs_started_between", (T0, T0 + HOUR, MAX_ADF_RUNS_SCANNED))]
+    # Any case, and a name with the run's own ID still matches its run.
+    assert find_adf(fake, job=ADF_NAME.lower())["runs_found"] == 3
+    one = find_adf(fake, job=f"{ADF_NAME}_a1b2c3d4-0000-4000-8000-000000000002")
+    assert [r["run_id"] for r in one["failed_runs"]] == [2]
+
+
+def test_adf_window_defaults_and_bad_bounds() -> None:
+    fake = FakeJobsClient()
+    assert find_adf(fake, after=None, before=None)["status"] == "not_found"
+    assert fake.calls[-1] == (
+        "list_runs_started_between",
+        (NOW - ADF_DEFAULT_WINDOW_DAYS * DAY, NOW, MAX_ADF_RUNS_SCANNED),
+    )
+    # A time without a zone is UTC; a date alone is its midnight.
+    find_adf(fake, after="2026-03-02T14:00:00", before="2026-03-03")
+    assert fake.calls[-1][1][:2] == (T0, T0 + 10 * HOUR)
+    before = len(fake.calls)
+    for after, until in (("yesterday", None), ("2026-03-02T15:00:00Z", "2026-03-02T14:00:00Z")):
+        assert find_adf(fake, after=after, before=until) == {"status": "rejected", "message": BAD_WINDOW}
+    assert len(fake.calls) == before, "a bad window makes no API call"
+
+
+def test_adf_name_with_no_run_in_the_window_is_not_found() -> None:
+    fake = FakeJobsClient()
+    fake.started_runs = [adf_run(1, start=T0 + 5 * HOUR)]
+    assert find_adf(fake) == {"status": "not_found", "message": ADF_RUNS_NOT_FOUND}
+    # A job name never takes this path.
+    fake.names[JOB] = "ADF style but a job"
+    find(fake, "Nightly Load")
+    assert "list_runs_started_between" not in names(fake.calls[1:])
+
+
+def test_adf_lookup_errors_and_logs_counts_only() -> None:
+    fake = FakeJobsClient()
+    fake.started_runs = [adf_run(1, start=T0 + 60_000)]
+    with capture_logs() as logs:
+        find_adf(fake)
+    [entry] = events(logs, "adf_runs_listed")
+    assert fields(entry) == {"scanned": "1", "matched": "1", "failed": "1"}
+    assert "pl_orders" not in rendered(logs)
+    fake.fail["list_runs_started_between"] = _wrapped(TemporarilyUnavailable("busy"))
+    assert find_adf(fake) == {"status": "error", "message": UNAVAILABLE}
+
+
+def test_find_description_tells_how_to_find_a_data_factory_run() -> None:
+    for phrase in ("ADF_<factory>_<pipeline>_<activity>", "started_after/started_before"):
+        assert phrase in FIND_DESCRIPTION, phrase
 
 
 # wrappers: each call builds a JobsClient on the app's WorkspaceClient

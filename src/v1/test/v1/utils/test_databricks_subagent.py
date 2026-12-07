@@ -197,6 +197,10 @@ def test_prompt_contract() -> None:
         "call `explain_run` again with `workspace` set to",
         "Never call `find_failed_runs` with a job ID from a run in another workspace",
         "tell the user to switch the chat's workspace for that",
+        # A run a Data Factory activity started is found by its ADF name and time window.
+        "find_failed_runs(job, started_after?, started_before?)",
+        "pass `job` as ADF_<factory>_<pipeline>_<activity>",
+        "then `explain_run` the failed runs it returns. A notebook's name is not a job name.",
     ):
         assert phrase in prompt, phrase
     for gone in (
@@ -221,6 +225,11 @@ def test_prompt_contract() -> None:
     assert "own Databricks access (not the user's)" in description
     # The orchestrator delegates workspace questions and runs from any workspace.
     for phrase in (
+        (
+            "finds and explains the Databricks run that an Azure Data Factory pipeline's "
+            "Databricks activity started"
+        ),
+        "Data Factory no longer has the run",
         "which Databricks workspaces the user can use",
         "switch the chat's Databricks workspace",
         "from any of the user's Databricks workspaces",
