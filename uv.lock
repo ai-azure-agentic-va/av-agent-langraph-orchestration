@@ -620,7 +620,7 @@ wheels = [
 
 [[package]]
 name = "deepagent-copilotkit-agui-backend"
-version = "3.12.0"
+version = "3.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
