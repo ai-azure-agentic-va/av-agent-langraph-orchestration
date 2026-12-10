@@ -4,7 +4,7 @@ The SDK is synchronous, so every call runs in a worker thread. We poll ourselves
 waiting server-side) so state changes can be streamed to the UI, and so a timeout or a client
 disconnect cancels the statement on the warehouse.
 
-Databricks refusing the app (403, e.g. no CAN USE on the warehouse) or its token (401), at
+Databricks refusing the caller (403, e.g. no CAN USE on the warehouse) or its token (401), at
 submit time, while polling or as the statement's own error, is ``permission_denied`` with no
 message: Databricks' text never reaches the model. Table-level refusals keep their own
 ``permission_or_not_found`` status.
@@ -24,7 +24,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from databricks.sdk.errors import BadRequest, DatabricksError, PermissionDenied, Unauthenticated
 from databricks.sdk.service.sql import (
@@ -47,14 +47,22 @@ _NOT_FOUND_OR_DENIED = (
     "INSUFFICIENT_PERMISSIONS",
     "PERMISSION_DENIED",
 )
-# Databricks refused the app or its token (as opposed to a table it can't read).
+# Databricks refused the caller or its token (as opposed to a table it can't read).
 _ACCESS_ERRORS = (PermissionDenied, Unauthenticated)
 MAX_MESSAGE_CHARS = 1000
 UNREACHABLE_MESSAGE = "Databricks didn't respond. Try again in a few minutes."
 
 logger = logging.getLogger(__name__)
 
-Status = Literal["completed", "failed", "permission_or_not_found", "permission_denied", "timeout"]
+# ``cluster_starting``: the workspace's all-purpose cluster was stopped (see ``sql.cluster``).
+Status = Literal[
+    "completed",
+    "failed",
+    "permission_or_not_found",
+    "permission_denied",
+    "timeout",
+    "cluster_starting",
+]
 
 APP_TAG = "langgraph-agent"
 
@@ -71,6 +79,20 @@ class StatementResult:
     rows: list[list[Any]] = field(default_factory=list)
     truncated: bool = False
     message: str | None = None
+
+
+class SqlClient(Protocol):
+    """Runs one statement on a workspace's SQL compute: :class:`StatementClient` on a SQL
+    warehouse, ``sql.cluster.ClusterStatementClient`` on an all-purpose cluster."""
+
+    async def execute(
+        self,
+        sql: str,
+        *,
+        parameters: dict[str, str] | None = None,
+        max_rows: int,
+        on_state: Callable[[StatementState], None] | None = None,
+    ) -> StatementResult: ...
 
 
 def _message(text: str) -> str:

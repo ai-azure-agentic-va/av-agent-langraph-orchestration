@@ -217,6 +217,114 @@ def test_a_bare_link_goes_back_on_the_answers_label() -> None:
         assert relinked(kept, answer + "\nhttps://kb.example.test/x") == kept
 
 
+def test_an_autolinked_url_goes_back_on_its_label_without_its_brackets() -> None:
+    """'<https://…>' came back '< [open run](…)>' and showed
+    as '< open run>'."""
+
+    run = "https://adf.azure.com/en/monitoring/pipelineruns/fc69?factory=/x/y"
+    monitor = "https://adf.azure.com/en/monitoring/pipelineruns?factory=/x/y"
+    answer = (
+        f"- runId=fc69 | pl_a | Failed | [open run](<{run}>)\n"
+        f"- in ADF Studio: [open Monitor](<{monitor}>)"
+    )
+    relinked = answer_summary._relinked
+    assert relinked(f"- pl_a failed (see run links such as <{run}>).", answer) == (
+        f"- pl_a failed (see run links such as [open run]({run}))."
+    )
+    assert relinked(f"- ADF Studio Monitor link: <{monitor}>.", answer) == (
+        f"- ADF Studio Monitor link [open Monitor]({monitor})."
+    )
+    # A URL the answer shows with no label stays an autolink.
+    assert relinked("See <https://kb.example.test/x>.", "https://kb.example.test/x") == (
+        "See <https://kb.example.test/x>."
+    )
+
+
+# Over 800 tokens: it opens on a sentence, then 120 rows.
+OPENING = "120 order pipelines failed this week with error 2200 [1]."
+VERY_LONG = (
+    OPENING
+    + "\n\n"
+    + "\n".join(f"- pl_orders_{n:03d} failed with error 2200 [1]." for n in range(120))
+    + f"\n\nSee the [runbook]({RUNBOOK})."
+)
+
+
+def test_an_answer_over_800_tokens_always_gets_a_summary() -> None:
+    """On top of the other rules: past 800 tokens the
+    answer is never shown whole. What the checks object to goes, and the rest of
+    the summary stays."""
+
+    assert answer_summary._tokens(VERY_LONG) > answer_summary._ALWAYS_SUMMARIZED_TOKENS
+    assert answer_summary._tokens(LONG) <= answer_summary._ALWAYS_SUMMARIZED_TOKENS
+    seven = "Seven: " + ", ".join(f"INC00034{n:02d}" for n in range(7)) + "."
+    kept = {
+        # A pointer: its sentence goes, or the parenthesis that holds it.
+        "120 failed [1]. Details are listed below.": "120 failed [1].",
+        "120 failed [1] (see the list above).": "120 failed [1].",
+        "- 120 failed [1].\n- See the full answer.\n- Most are pl_orders.": (
+            "- 120 failed [1].\n- Most are pl_orders."
+        ),
+        # A link the answer does not have keeps its label; a bare one goes.
+        "120 failed [1]; see the [runbook](https://evil.example/x).": "120 failed [1]; see the runbook.",
+        "120 failed [1]: https://evil.example/x": "120 failed [1]:",
+        # A marker the answer does not have goes, as always.
+        "120 failed [1] [9].": "120 failed [1].",
+        # Seven records are kept as written.
+        seven: seven,
+    }
+    for reply, expected in kept.items():
+        assert _summary(_after_agent(_turn(VERY_LONG), _FakeModel(reply))) == expected, reply
+    # A summary that passes the checks is kept as it is.
+    assert _summary(_after_agent(_turn(VERY_LONG), _FakeModel(SUMMARY))) == SUMMARY
+    # The same reply still drops the summary of a shorter answer.
+    assert (
+        _after_agent(_turn(LONG), _FakeModel("Fifty failed [1]. Details are listed below.")) is None
+    )
+
+
+def test_with_no_summary_written_an_over_800_token_answer_opens_with_its_first_paragraph() -> None:
+    saved = answer_summary._TIMEOUT_SECONDS
+    answer_summary._TIMEOUT_SECONDS = 0.05
+    try:
+        for model in (
+            _FakeModel(error=RuntimeError),  # the call fails
+            _FakeModel(delay=0.5),  # or times out
+            _FakeModel("See the full answer."),  # or nothing is left of it
+            _FakeModel(" [7] "),
+        ):
+            sent: list[Any] = []
+            with _summary_model(model):
+                update = asyncio.run(
+                    AnswerSummaryMiddleware().aafter_agent(
+                        {"messages": _turn(VERY_LONG)}, SimpleNamespace(stream_writer=sent.append)
+                    )
+                )
+            assert _summary(update) == OPENING, model.reply
+            # The UI's last event carries it: View details shows, as for any summary.
+            assert sent[-1] == {"type": "summary", "text": OPENING, "done": True}
+    finally:
+        answer_summary._TIMEOUT_SECONDS = saved
+
+
+def test_the_opening_that_stands_in_is_the_first_paragraph_cut_to_its_sentences() -> None:
+    lead = answer_summary._lead
+    assert lead("12 Failed run(s) in factory 'adf'\n\n| a | b |\n| --- | --- |") == (
+        "12 Failed run(s) in factory 'adf'"
+    )
+    # A heading, a table or a code block above it is skipped; a list gives its first item.
+    assert lead("## Runs\n\n| a |\n| --- |\n\n- 3 runs failed.\n- 2 recovered.") == "3 runs failed."
+    # Lines of one paragraph read as one; past 60 words it ends on its last full sentence.
+    words = " ".join(["word"] * 50)
+    assert (
+        lead(f"First line\nsecond line. {words} more.") == f"First line second line. {words} more."
+    )
+    long_sentence = "Pipelines " + " ".join(["failed"] * 70)
+    assert lead(f"One sentence. {long_sentence}.") == "One sentence."
+    assert lead(long_sentence) == " ".join(long_sentence.split()[:60]) + " …"
+    assert lead("| a |\n| --- |") is None
+
+
 def _streamed(pieces: int = 4) -> list[dict[str, Any]]:
     """The events for SUMMARY written in ``pieces`` pieces of 16 characters, then done."""
 

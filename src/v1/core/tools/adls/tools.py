@@ -6,7 +6,7 @@ import asyncio
 import fnmatch
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from time import perf_counter
@@ -25,13 +25,17 @@ settings = get_settings()
 
 _MAX_MSG = 600
 _MAX_FILES_SHOWN = 40
-_MAX_LISTED = 5000
+# Azure returns 5,000 names per call, so this is about 20 calls per folder.
+_MAX_LISTED = 100_000
 # Landing folder -> what a file there means.
 _FOLDER_STATUS = {
     "archive": "File received and processed successfully",
     "error": "File received; processing failed",
     "inbound": "File received; still being processed",
 }
+# Searched only when inbound, error and archive have no file for the day.
+_OTHER = "other folders"
+_OTHER_STATUS = "File is processed"
 _WILDCARDS = frozenset("*?[")
 # A date folder: 2026-10-12, 20261012 or a run stamp such as 20261012102500.
 _DATE_FOLDER = re.compile(r"(\d{4})-?(\d{2})-?(\d{2})(?:[T_-]?\d{4,6})?")
@@ -123,7 +127,8 @@ async def check_file_arrival(
 ) -> str:
     """Check whether a file landed in an ADLS landing (LND) folder on a business date.
 
-    Lists the inbound, error and archive folders under ``path`` and reports the
+    Lists the inbound, error and archive folders under ``path`` and, when none of
+    them has a file for that date, every other folder under ``path``. Reports the
     files last modified on that date, with where and when each landed, and
     compares the arrival time against the SLA when one is given.
 
@@ -159,10 +164,11 @@ async def check_file_arrival(
         results = await asyncio.gather(
             *(_list_folder(container, request, folder) for folder in _FOLDER_STATUS)
         )
-        # Anything listed proves the path exists; otherwise ask storage once more.
-        exists = any(result.seen for result in results) or await _path_exists(
-            container, request.prefix
-        )
+        if not any(result.files for result in results):
+            results.append(await _list_folder(container, request, _OTHER))
+        # That last listing reads the landing folder itself, so it proves the path
+        # exists; a failed listing is not proof that it doesn't.
+        exists = any(result.seen or result.error for result in results)
         logger.info(
             "ADLS file arrival check for %r returned in %.0f ms: %s",
             request.prefix,
@@ -515,12 +521,17 @@ def _time_of_day(match: re.Match[str]) -> time | None:
 
 
 async def _list_folder(container: ContainerClient, request: _Request, folder: str) -> _FolderResult:
-    """Files under ``<prefix>/<folder>/`` last modified inside the business day."""
+    """Files under ``<prefix>/<folder>/`` last modified inside the business day.
+
+    ``_OTHER`` reads the landing folder itself, minus inbound, error and archive.
+    """
     start, end = request.window
-    listing = f"{request.prefix}/{folder}/"
+    other = folder == _OTHER
+    listing = f"{request.prefix}/" if other else f"{request.prefix}/{folder}/"
+    skip = _FOLDER_STATUS if other else ()
     result, scanned = _FolderResult(folder), 0
     try:
-        async for blob in _folder_blobs(container, listing, request.day, result):
+        async for blob in _folder_blobs(container, listing, request.day, result, skip):
             # Gen2 folder placeholders (hdi_isfolder) are not files.
             if (blob.metadata or {}).get("hdi_isfolder") == "true" or _ignored(blob.name):
                 continue
@@ -549,15 +560,20 @@ async def _list_folder(container: ContainerClient, request: _Request, folder: st
 
 
 async def _folder_blobs(
-    container: ContainerClient, root: str, day: date, result: _FolderResult
+    container: ContainerClient,
+    root: str,
+    day: date,
+    result: _FolderResult,
+    skip: Collection[str] = (),
 ) -> AsyncIterator[BlobProperties]:
-    """Blobs under ``root``, skipping date folders more than a day away from ``day``."""
+    """Blobs under ``root``, skipping the ``skip`` subfolders and date folders more
+    than a day away from ``day``."""
     folders, skipped = [], False
     async for item in container.walk_blobs(name_starts_with=root, include=["metadata"]):
         result.seen = True
         if not isinstance(item, BlobPrefix):
             yield item
-        elif _far_date_folder(item.name[len(root) :], day):
+        elif item.name[len(root) : -1] in skip or _far_date_folder(item.name[len(root) :], day):
             skipped = True
         else:
             folders.append(item.name)
@@ -629,20 +645,6 @@ def _dataset_folder(name: str) -> str:
     return ""
 
 
-async def _path_exists(container: ContainerClient, prefix: str) -> bool:
-    try:
-        async for _ in container.list_blobs(name_starts_with=f"{prefix}/", results_per_page=1):
-            return True
-    except Exception:  # a listing failure is reported per folder instead
-        logger.debug(
-            "ADLS existence check under %r failed; treating the path as present",
-            f"{prefix}/",
-            exc_info=True,
-        )
-        return True
-    return False
-
-
 def _error_code(exc: Exception) -> str:
     """Short error for the user; the full text goes to the log only."""
     code = getattr(exc, "error_code", None) or type(exc).__name__
@@ -688,7 +690,7 @@ def _render(request: _Request, results: list[_FolderResult], exists: bool) -> st
         newest = max(found, key=lambda result: result.files[0].last_modified)
         blob = newest.files[0]
         lines += [
-            _field("status", _FOLDER_STATUS[newest.folder]),
+            _field("status", _FOLDER_STATUS.get(newest.folder, _OTHER_STATUS)),
             _field("arrived", _format_time(blob.last_modified, request.zone, request.sla)),
         ]
         if request.sla:
@@ -732,8 +734,8 @@ def _miss_status(request: _Request, results: list[_FolderResult], exists: bool) 
         )
     matching = f"matching '{request.pattern}' " if request.pattern else ""
     return (
-        f"File not found for this date — no file {matching}under inbound, "
-        f"error or archive was last modified on {request.day:%m/%d/%Y}"
+        f"File not found for this date — no file {matching}under inbound, error, "
+        f"archive or any other folder was last modified on {request.day:%m/%d/%Y}"
     )
 
 

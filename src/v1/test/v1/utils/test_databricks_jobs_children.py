@@ -37,7 +37,7 @@ from v1.core.tools.databricks.jobs.children import (
     MAX_CHILD_RUNS_SCANNED,
     find_child_failure,
 )
-from v1.core.tools.databricks.jobs.client import JobsApiError
+from v1.core.tools.databricks.client import JobsApiError
 from v1.core.tools.databricks.jobs.reports import OUTPUT_EXPIRED, OUTPUT_UNREADABLE
 
 FOLDER = "/Users/dev@example.com/run-failures-fixture"

@@ -1,9 +1,11 @@
-"""The ``list_workspaces`` tool (``v1.core.tools.databricks.workspaces``).
+"""The ``list_workspaces`` and ``switch_workspace`` tools
+(``v1.core.tools.databricks.workspaces``).
 
-The registry is set through the process's snapshot; the run's ``configurable`` is replaced
-on the ``run_workspace`` module. Every configured workspace is listed (access is the
-access-control file's, not the mapping's), the chat's own is marked, and nothing calls
-Databricks.
+The registry is set through the process's snapshot; the run's config is replaced on the
+``run_workspace`` (and, for switching, ``routing``) module. Every configured workspace is
+listed (access is the access-control file's, not the mapping's), the chat's own is marked,
+and nothing calls Databricks. A switch by name lasts for the chat's thread; one by table
+asks the router (``route_run``, faked here; its own tests cover the catalog index).
 
 Runs standalone (``python test_databricks_workspace_tool.py``).
 """
@@ -12,18 +14,24 @@ from __future__ import annotations
 
 import contextlib
 import json
-from typing import Any
+from unittest.mock import patch
 
-from databricks_test_support import run_tests
+from databricks_test_support import routed_to, run_async, run_tests, valid_workspace
 
+import v1.core.tools.databricks.routing as routing
 import v1.core.tools.databricks.run_workspace as rw
 import v1.core.tools.databricks.workspaces as wt
-from v1.core.tools.databricks.workspace_mapping import WORKSPACE_UNAVAILABLE_MESSAGE, Workspace, validate_entry
+from v1.core.tools.databricks.workspace_mapping import WORKSPACE_UNAVAILABLE_MESSAGE
 from v1.core.tools.databricks.workspaces import (
     LIST_WORKSPACES,
+    NAME_UNKNOWN_MESSAGE,
+    ONE_ARGUMENT_MESSAGE,
     SWITCH_HINT,
+    SWITCH_WORKSPACE,
+    TABLE_NAME_MESSAGE,
     build_workspace_tools,
     list_workspaces_payload,
+    switch_workspace_payload,
 )
 from v1.core.tools.databricks.workspace_mapping import set_workspaces
 from v1.core.tools.databricks import client as databricks_client
@@ -44,18 +52,12 @@ REGISTRY = {
 }
 
 
-def _workspace(alias: str, entry: dict[str, Any]) -> Workspace:
-    ws = validate_entry(alias, entry)
-    assert isinstance(ws, Workspace), (alias, ws)
-    return ws
-
-
 @contextlib.contextmanager
 def _run(configurable: dict | None, registry=REGISTRY):
     """A run with ``configurable`` over ``registry`` (in order)."""
 
     saved = rw.get_config
-    set_workspaces(tuple(_workspace(a, e) for a, e in registry.items()))
+    set_workspaces(tuple(valid_workspace(a, e) for a, e in registry.items()))
     rw.get_config = lambda: {"configurable": configurable}
     try:
         yield
@@ -74,7 +76,7 @@ def test_lists_every_configured_workspace_in_order() -> None:
 
 
 def test_reads_the_workspaces_on_its_module() -> None:
-    only = (_workspace("solo", REGISTRY["shared"]),)
+    only = (valid_workspace("solo", REGISTRY["shared"]),)
     saved = wt.workspaces
     wt.workspaces = lambda: only
     try:
@@ -126,28 +128,194 @@ def test_makes_no_databricks_call() -> None:
     async def refuse(host: str):
         raise AssertionError(f"Databricks called for {host}")
 
-    saved = databricks_client.app_workspace_client
-    databricks_client.app_workspace_client = refuse
+    saved = databricks_client.workspace_client
+    databricks_client.workspace_client = refuse
     try:
         with _run({"databricks_workspace": "dev"}):
-            [tool] = build_workspace_tools()
-            p = json.loads(tool.invoke({}))
+            listing, _ = build_workspace_tools()
+            p = json.loads(listing.invoke({}))
     finally:
-        databricks_client.app_workspace_client = saved
+        databricks_client.workspace_client = saved
     assert p["status"] == "ok" and p["current"] == "dev", p
 
 
 def test_switch_hint_text() -> None:
-    assert SWITCH_HINT == "To use another workspace, choose it in the chat's workspace picker."
+    assert SWITCH_HINT == (
+        'To use another workspace, ask for it by name (for example "use dbw-ops"); '
+        "the chat keeps using it until you switch again."
+    )
     with _run({"databricks_workspace": "dev"}):
         p = json.loads(list_workspaces_payload())
-    assert p["switch_hint"] == "To use another workspace, choose it in the chat's workspace picker."
+    assert p["switch_hint"] == SWITCH_HINT
 
 
-def test_tool_takes_no_arguments() -> None:
-    [tool] = build_workspace_tools()
-    assert LIST_WORKSPACES == "list_workspaces" and tool.name == LIST_WORKSPACES
-    assert not tool.args, tool.args
+def test_tool_names_and_arguments() -> None:
+    listing, switch = build_workspace_tools()
+    assert LIST_WORKSPACES == "list_workspaces" and listing.name == LIST_WORKSPACES
+    assert not listing.args, listing.args
+    assert SWITCH_WORKSPACE == "switch_workspace" and switch.name == SWITCH_WORKSPACE
+    assert set(switch.args) == {"workspace", "table"}, switch.args
+
+
+
+def test_list_workspaces_effective() -> None:
+    """``current`` is always the chat's workspace; ``effective`` is the one the run uses."""
+
+    import v1.core.tools.databricks.routing as routing
+
+    dev = valid_workspace("dev", REGISTRY["dev"])
+    shared = valid_workspace("shared", REGISTRY["shared"])
+    with _run({"databricks_workspace": "dev"}), routed_to("r-list"):
+        p = json.loads(list_workspaces_payload())
+        assert p["current"] == "dev" and p["effective"] == "dev", p
+        routing.set_routing(
+            "r-list", routing.Routing(workspace=shared, routed_from=dev, catalog="main")
+        )
+        p = json.loads(list_workspaces_payload())
+    assert p["current"] == "dev" and p["effective"] == "shared", p
+    assert [w["current"] for w in p["workspaces"]] == [True, False], p
+
+
+def test_description_mentions_effective() -> None:
+    assert "`effective`" in wt.LIST_DESCRIPTION
+    assert "differs from `current`" in wt.LIST_DESCRIPTION
+
+
+# -- switch_workspace ------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _chat(alias: str = "dev", *, thread_id: str | None = "t-switch", run_id: str = "r-s1"):
+    """A run ``run_id`` in thread ``thread_id`` whose chat is on ``alias``; yields the run's
+    config (change ``metadata.run_id`` to start the next run)."""
+
+    config = {
+        "metadata": {"run_id": run_id},
+        "configurable": {"databricks_workspace": alias, "thread_id": thread_id},
+    }
+    if thread_id is not None:
+        routing.forget_thread(thread_id)
+    set_workspaces(tuple(valid_workspace(a, e) for a, e in REGISTRY.items()))
+    try:
+        with (
+            patch.object(rw, "get_config", lambda: config),
+            patch.object(routing, "get_config", lambda: config),
+        ):
+            yield config
+    finally:
+        set_workspaces(())
+        routing._routes.clear()
+        if thread_id is not None:
+            routing.forget_thread(thread_id)
+
+
+def _switch(**kwargs: str | None) -> dict:
+    return json.loads(run_async(switch_workspace_payload(**kwargs)))
+
+
+def test_switch_by_alias_or_label_moves_the_run() -> None:
+    for name in ("shared", "Shared", " SHARED ", "`shared`"):
+        with _chat():
+            p = _switch(workspace=name)
+            assert p == {
+                "status": "ok",
+                "workspace": "Shared",
+                "alias": "shared",
+                "switched_from": "Dev",
+                "switched": True,
+                "jobs_enabled": False,
+            }, (name, p)
+            assert rw.run_workspace()[0].alias == "shared"
+            assert rw.chat_workspace()[0].alias == "dev"
+
+
+def test_switch_by_name_is_kept_for_the_chat() -> None:
+    with _chat() as config:
+        _switch(workspace="shared")
+        config["metadata"]["run_id"] = "r-s2"  # the user's next message
+        routed = routing.current_routing()
+        assert routed is not None and routed.reason == routing.BY_THREAD, routed
+        assert rw.run_workspace()[0].alias == "shared"
+        assert json.loads(list_workspaces_payload())["effective"] == "shared"
+        # Switching back to the chat's own workspace forgets the choice.
+        p = _switch(workspace="dev")
+        assert p["alias"] == "dev" and p["switched"] is False, p
+        assert rw.run_workspace()[0].alias == "dev"
+        config["metadata"]["run_id"] = "r-s3"
+        assert routing.current_routing() is None
+        assert rw.run_workspace()[0].alias == "dev"
+
+
+def test_switch_without_a_thread_lasts_the_run() -> None:
+    with _chat(thread_id=None) as config:
+        assert _switch(workspace="shared")["switched"] is True
+        assert rw.run_workspace()[0].alias == "shared"
+        config["metadata"]["run_id"] = "r-s2"
+        assert rw.run_workspace()[0].alias == "dev"
+
+
+def test_thread_choice_drops_when_the_chat_workspace_changes() -> None:
+    with _chat() as config:
+        _switch(workspace="shared")
+        config["metadata"]["run_id"] = "r-s2"
+        config["configurable"]["databricks_workspace"] = "shared"  # picked in the picker
+        assert routing.current_routing() is None
+        config["configurable"]["databricks_workspace"] = "dev"
+        assert routing.current_routing() is None  # forgotten for good
+
+
+def test_switch_unknown_name_is_rejected_with_the_aliases() -> None:
+    with _chat():
+        p = _switch(workspace="prod")
+        assert p == {
+            "status": "rejected",
+            "message": NAME_UNKNOWN_MESSAGE,
+            "workspaces": ["dev", "shared"],
+        }, p
+        assert rw.run_workspace()[0].alias == "dev"
+
+
+def test_switch_needs_exactly_one_argument() -> None:
+    with _chat():
+        for kwargs in ({}, {"workspace": " ", "table": ""}, {"workspace": "shared", "table": "a.b.c"}):
+            p = _switch(**kwargs)
+            assert p == {"status": "rejected", "message": ONE_ARGUMENT_MESSAGE}, (kwargs, p)
+        assert routing.current_routing() is None
+
+
+def test_switch_by_table_asks_the_router() -> None:
+    dev = valid_workspace("dev", REGISTRY["dev"])
+    shared = valid_workspace("shared", REGISTRY["shared"])
+    asked: list[list[str]] = []
+
+    async def fake_route_run(names):
+        asked.append(list(names))
+        if names[0].startswith("main."):
+            return None  # the run's workspace has it
+        routed = routing.Routing(workspace=shared, routed_from=dev, catalog="cat")
+        routing.set_routing("r-s1", routed)
+        return routed
+
+    with _chat(), patch.object(routing, "route_run", fake_route_run):
+        p = _switch(table="main.sales.orders")
+        assert p["alias"] == "dev" and p["switched"] is False, p
+        p = _switch(table="cat.s.t")
+        assert p["alias"] == "shared" and p["switched"] is True, p
+        assert _switch(table="s.t") == {"status": "rejected", "message": TABLE_NAME_MESSAGE}
+    assert asked == [["main.sales.orders"], ["cat.s.t"]], asked
+
+
+def test_switch_with_a_refused_chat_workspace_is_unavailable() -> None:
+    with _chat("gone"):
+        p = _switch(workspace="shared")
+    assert p == {"status": "error", "message": WORKSPACE_UNAVAILABLE_MESSAGE}, p
+
+
+def test_switch_tool_invokes_async() -> None:
+    with _chat():
+        _, switch = build_workspace_tools()
+        p = json.loads(run_async(switch.ainvoke({"workspace": "Shared"})))
+    assert p["alias"] == "shared", p
 
 
 if __name__ == "__main__":

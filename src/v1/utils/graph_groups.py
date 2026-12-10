@@ -150,6 +150,17 @@ def _obo_missing_config() -> list[str]:
     missing: list[str] = []
     if not _truthy_env("AGENT_AUTH_GROUPS_OBO", "true"):
         missing.append("AGENT_AUTH_GROUPS_OBO disabled")
+    return missing + obo_credentials_missing()
+
+
+def obo_credentials_missing() -> list[str]:
+    """Names of the confidential-client settings OBO needs that are unset.
+
+    Only the credentials (tenant, client id, client secret), not the Graph feature
+    flag: other OBO users (Databricks) need the same credentials but not that flag.
+    """
+
+    missing: list[str] = []
     if not _obo_tenant():
         missing.append("ENTRA_TENANT_ID")
     if not _obo_client_id():
@@ -330,19 +341,32 @@ def _collect_groups(
     return tuple(sorted(by_id.values(), key=lambda g: g.id))
 
 
+class OboToken(NamedTuple):
+    """A token from an on-behalf-of exchange and when it expires (epoch seconds)."""
+
+    token: str
+    expires_at: float
+
+
 def _acquire_obo_graph_token(user_assertion: str, timeout: float) -> str:
-    """Exchange the caller's access token for a delegated Graph token (OBO).
+    """Exchange the caller's access token for a delegated Graph token (OBO)."""
+
+    return acquire_obo_token(user_assertion, _obo_scope(), timeout).token
+
+
+def acquire_obo_token(user_assertion: str, scope: str, timeout: float) -> OboToken:
+    """Exchange the caller's access token for a delegated token for ``scope`` (OBO).
 
     Raises on misconfiguration or an Entra error (e.g. ``AADSTS65001`` consent
-    required, ``AADSTS500131`` audience mismatch) so the caller's best-effort
-    handler returns ``()`` and logs the cause. Never logs the secret or assertion.
+    required, ``AADSTS500131`` audience mismatch, ``AADSTS50076`` interaction
+    required); callers decide whether that is fatal. Never logs the secret,
+    the assertion or the token.
     """
 
     tenant = _obo_tenant()
     client_id = _obo_client_id()
     client_secret = _obo_client_secret()
     if not (tenant and client_id and client_secret):
-        # Should not happen (obo_configured() gates the OBO path) but guard anyway.
         raise RuntimeError("OBO is not fully configured (tenant/client_id/secret)")
 
     token_url = f"https://login.microsoftonline.com/{urllib.parse.quote(tenant)}/oauth2/v2.0/token"
@@ -352,7 +376,7 @@ def _acquire_obo_graph_token(user_assertion: str, timeout: float) -> str:
             "client_id": client_id,
             "client_secret": client_secret,
             "assertion": user_assertion,
-            "scope": _obo_scope(),
+            "scope": scope,
             "requested_token_use": "on_behalf_of",
         }
     ).encode("ascii")
@@ -363,6 +387,7 @@ def _acquire_obo_graph_token(user_assertion: str, timeout: float) -> str:
         headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
     )
 
+    issued_at = time.time()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             payload = json.loads(response.read().decode("utf-8"))
@@ -378,7 +403,11 @@ def _acquire_obo_graph_token(user_assertion: str, timeout: float) -> str:
     access_token = payload.get("access_token")
     if not isinstance(access_token, str) or not access_token:
         raise RuntimeError("OBO token response missing access_token")
-    return access_token
+    try:
+        lifetime = float(payload.get("expires_in"))
+    except (TypeError, ValueError):
+        lifetime = 0.0  # unknown lifetime: treat as already expiring, never cache it
+    return OboToken(access_token, issued_at + max(lifetime, 0.0))
 
 
 def _read_aad_error(exc: urllib.error.HTTPError) -> dict[str, Any]:
@@ -442,7 +471,10 @@ def _decode_token_identity(token: str) -> dict[str, Any]:
 
 __all__ = [
     "GraphGroup",
+    "OboToken",
+    "acquire_obo_token",
     "graph_groups_enabled",
     "obo_configured",
+    "obo_credentials_missing",
     "resolve_groups_via_graph",
 ]

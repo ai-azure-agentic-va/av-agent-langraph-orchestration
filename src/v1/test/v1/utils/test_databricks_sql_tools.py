@@ -1,8 +1,9 @@
 """Tests for the Databricks SQL tools (ported from databricks-agent ``test_tools.py``).
 
 The plain functions (``search``, ``describe``, ``run_query``) run against a fake
-``StatementClient``. The LangChain tools run with ``app_workspace_client`` and
-``run_workspace`` replaced through ``v1.core.tools.databricks.sql.tools``, and the caller
+``StatementClient``. The LangChain tools run with ``workspace_client`` and
+the token store (``user_tokens``) replaced through ``v1.core.tools.databricks.client``, ``run_workspace``
+through ``v1.core.tools.databricks.sql.tools``, and the caller
 given as the run's ``langgraph_auth_user``. No network.
 Runs standalone (``python test_databricks_sql_tools.py``).
 """
@@ -11,23 +12,37 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 from types import SimpleNamespace
 
 from databricks.sdk.service.sql import StatementState
 from azure.core.exceptions import ClientAuthenticationError
-from databricks_test_support import FakeStatementClient, patched_env, platform_user, run_tests
+from databricks_test_support import (
+    ROUTING_INDEX,
+    FakeStatementClient,
+    databricks_config,
+    databricks_session,
+    json_result,
+    patched_env,
+    platform_user,
+    routed_run,
+    run_tests,
+)
 from databricks_test_support import captured_logs as _captured_logs
 
 from v1.core.tools.databricks import client as databricks_client
 
+import v1.core.tools.databricks.routing as routing
 import v1.core.tools.databricks.run_workspace as run_workspace_module
 import v1.core.tools.databricks.sql.selection as sql_selection
 import v1.core.tools.databricks.sql.tools as sql_tools
 from v1.core.config import Settings
+from v1.core.config import Limits
 from v1.core.tools.databricks.workspace_mapping import WORKSPACE_UNAVAILABLE_MESSAGE, Workspace
 from v1.core.tools.databricks import build_databricks_tools
 from v1.core.tools.databricks.sql.scope import DataScope
+from v1.core.tools.databricks.sql.cluster import ClusterStatementClient
 from v1.core.tools.databricks.sql.statements import StatementClient, StatementResult
 from v1.core.tools.databricks.sql.tools import (
     DESCRIBING,
@@ -78,23 +93,16 @@ def _json(coro) -> dict:
     return json.loads(asyncio.run(coro))
 
 
-def _settings(**overrides: object) -> SimpleNamespace:
-    values = {
-        # Not a Settings field: the run workspace's allowlist (see ``_Tools``).
-        "databricks_data_allowlist": None,
-        "databricks_sql_timeout_seconds": 50,
-        "databricks_jobs_timeout_seconds": 30,
-        "databricks_sql_poll_interval_seconds": 1,
-        "databricks_sql_max_rows_to_model": 50,
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+def _settings(*, databricks_data_allowlist: str | None = None) -> SimpleNamespace:
+    """Stand-in settings (the tools read none of them: limits are the workspace's)."""
+
+    # Not a Settings field: the run workspace's allowlist (see ``_Tools``).
+    return SimpleNamespace(databricks_data_allowlist=databricks_data_allowlist)
 
 
-@contextlib.contextmanager
-def _on_workspace(allowlist: str | None = None):
-    """Resolve every run to workspace ``main`` scoped by ``allowlist`` (no fallback)."""
-    workspace = Workspace(
+def _workspace(allowlist: str | None = None, limits: Limits = Limits()) -> Workspace:
+    """Workspace ``main`` scoped by ``allowlist``, with ``limits``."""
+    return Workspace(
         alias="main",
         label="Databricks",
         host="https://ws",
@@ -102,7 +110,14 @@ def _on_workspace(allowlist: str | None = None):
         data_allowlist=allowlist,
         scope=DataScope.parse(allowlist),
         jobs_enabled=True,
+        limits=limits,
     )
+
+
+@contextlib.contextmanager
+def _on_workspace(allowlist: str | None = None, limits: Limits = Limits()):
+    """Resolve every run to workspace ``main`` scoped by ``allowlist`` (no fallback)."""
+    workspace = _workspace(allowlist, limits)
     saved = sql_tools.run_workspace
     sql_tools.run_workspace = lambda: (workspace, False)
     try:
@@ -117,48 +132,57 @@ CLIENT_UNAVAILABLE = {"status": "error", "message": CLIENT_UNAVAILABLE_MESSAGE}
 
 
 class _Tools:
-    """Built SQL tools wired to a fake client; replaces ``app_workspace_client``, runs as
-    ``user`` (``None``: outside a run, so no caller) and resolves the run to
-    ``_on_workspace`` with the settings' allowlist."""
+    """Built SQL tools wired to a fake client, through ``databricks_session``: runs as
+    ``user`` (``{}``: no caller) and resolves the run to ``_on_workspace`` with the
+    settings' allowlist and ``limits``."""
 
     def __init__(
         self,
         *,
         fail_with: Exception | None = None,
-        user: dict | None = CALLER,
+        kept_token: str | None = "user-token",
+        user: dict = CALLER,
+        limits: Limits = Limits(),
         **settings: object,
     ) -> None:
         self.fake = FakeStatementClient()
+        self.credential = kept_token
         self.workspace = object()
         self.factory_args: list[object] = []
         self.warehouse_ids: list[str] = []
         self.query_tags: list[dict | None] = []
-        self.client_hosts: list[str] = []
 
-        async def fake_app_workspace_client(host: str) -> object:
-            self.client_hosts.append(host)
+        def build(host: str) -> object:
             if fail_with is not None:
                 raise fail_with
             return self.workspace
 
         def factory(
-            workspace_client: object, warehouse_id: str, query_tags: dict | None = None
+            workspace_client: object, workspace: Workspace, query_tags: dict | None = None
         ) -> FakeStatementClient:
             self.factory_args.append(workspace_client)
-            self.warehouse_ids.append(warehouse_id)
+            self.warehouse_ids.append(workspace.sql_warehouse_id)
             self.query_tags.append(query_tags)
             return self.fake
 
-        self._saved = sql_tools.app_workspace_client, databricks_client.get_config
-        sql_tools.app_workspace_client = fake_app_workspace_client
-        if user is not None:
-            auth_user = platform_user(dict(user))
-            databricks_client.get_config = lambda: {
-                "configurable": {"langgraph_auth_user": auth_user}
-            }
-        self._workspace = _on_workspace(_settings(**settings).databricks_data_allowlist)
+        self._session = databricks_session(kept_token=kept_token, user=user, build=build)
+        self.seen = self._session.__enter__()
+        self._workspace = _on_workspace(_settings(**settings).databricks_data_allowlist, limits)
         self.run_workspace = self._workspace.__enter__()
         self.by_name = {t.name: t for t in build_sql_tools(_settings(**settings), factory)}
+
+    @property
+    def client_hosts(self) -> list[str]:
+        return self.seen["hosts"]
+
+    @property
+    def credentials(self) -> list[str]:
+        """The token each client was built with."""
+        return self.seen["tokens"]
+
+    @property
+    def credential_callers(self) -> list[str]:
+        return self.seen["asked"]
 
     def call(self, name: str, args: dict) -> dict:
         return _json(self.by_name[name].ainvoke(args))
@@ -171,7 +195,7 @@ class _Tools:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        sql_tools.app_workspace_client, databricks_client.get_config = self._saved
+        self._session.__exit__(None, None, None)
         self._workspace.__exit__(None, None, None)
 
 
@@ -252,7 +276,7 @@ def test_search_reports_warehouse_start_and_relays_errors() -> None:
     statuses: list[str] = []
     out = _json(search(fake_sql, "taxi", scope=OPEN, on_status=statuses.append))
     assert statuses == [SEARCHING, WAITING]
-    assert out["status"] == "permission_denied" and "workspace admin" in out["message"]
+    assert out["status"] == "permission_denied" and "Databricks admin" in out["message"]
     assert "CAN USE" not in out["message"]
 
 
@@ -384,8 +408,8 @@ def test_run_query_error_messages() -> None:
     cases = [
         ("timeout", "narrower"),
         ("failed", "UNRESOLVED_COLUMN"),
-        ("permission_or_not_found", "doesn't have access"),
-        ("permission_denied", "workspace admin"),
+        ("permission_or_not_found", "can't read it"),
+        ("permission_denied", "Databricks admin"),
     ]
     for status, text in cases:
         fake_sql = FakeStatementClient(StatementResult(status, message="[UNRESOLVED_COLUMN] x"))
@@ -422,7 +446,7 @@ def test_run_sql_returns_checked_sql_and_capped_rows() -> None:
 
 
 def test_run_sql_uses_the_configured_row_caps() -> None:
-    with _Tools(databricks_sql_max_rows_to_model=3) as tools:
+    with _Tools(limits=Limits(sql_max_rows_to_model=3)) as tools:
         tools.fake.results = [numbers(5)]
         out = tools.call("run_sql", {"query": "SELECT n FROM samples.nyctaxi.trips"})
         assert len(out["rows"]) == 3 and tools.fake.calls[0]["max_rows"] == 3
@@ -465,7 +489,7 @@ def test_credential_failure_is_unavailable_payload() -> None:
     error = ClientAuthenticationError("token request failed: secret-detail")
     with (
         _Tools(fail_with=error) as tools,
-        _captured_logs(sql_tools.__name__, databricks_client.__name__) as logs,
+        _captured_logs(databricks_client.__name__) as logs,
     ):
         for name, args in CLIENT_CALLS:
             out = tools.call(name, args)
@@ -479,7 +503,7 @@ def test_credential_failure_is_unavailable_payload() -> None:
 
 def test_tools_return_unavailable_when_the_client_cannot_be_built() -> None:
     error = ValueError("host metadata https://h?token=dapi-secret")
-    with _Tools(fail_with=error) as tools, _captured_logs(sql_tools.__name__) as logs:
+    with _Tools(fail_with=error) as tools, _captured_logs(databricks_client.__name__) as logs:
         for name, args in CLIENT_CALLS:
             out = tools.call(name, args)
             assert out == {**CLIENT_UNAVAILABLE, "workspace": LABEL}, (name, out)
@@ -488,15 +512,41 @@ def test_tools_return_unavailable_when_the_client_cannot_be_built() -> None:
     assert "ValueError" in captured and "dapi-secret" not in captured, captured
 
 
+def test_sql_tools_build_the_client_with_the_callers_credential() -> None:
+    with _Tools() as tools:
+        tools.call("run_sql", {"query": "SELECT 1"})
+        assert tools.credentials == [tools.credential]
+        assert tools.credential_callers == [CALLER["identity"]]
+
+
+def test_no_databricks_token_is_the_databricks_sign_in_payload() -> None:
+    expected = {
+        "status": "error",
+        "message": databricks_client.DATABRICKS_SIGN_IN_MESSAGE,
+        "workspace": LABEL,
+    }
+    with (
+        _Tools(kept_token=None) as tools,
+        _captured_logs(databricks_client.__name__) as logs,
+    ):
+        for name, args in CLIENT_CALLS:
+            assert tools.call(name, args) == expected, name
+        assert tools.client_hosts == [] and tools.fake.calls == []
+    captured = logs.getvalue()
+    assert "databricks_token_missing tool=" in captured, captured
+    assert "databricks_call" not in captured, captured
+
+
 def test_no_identity_is_sign_in_payload() -> None:
     # Outside a run there is no langgraph_auth_user, so no caller: no client is built.
-    with _Tools(user=None) as tools, _captured_logs(databricks_client.__name__) as logs:
+    with _Tools(user={}) as tools, _captured_logs(databricks_client.__name__) as logs:
         for name, args in CLIENT_CALLS:
             out = tools.call(name, args)
             expected = {"status": "error", "workspace": LABEL, "message": SIGN_IN_MESSAGE}
             assert out == expected, (name, out)
         assert tools.untouched() and tools.factory_args == []
-    assert logs.messages == []
+    # The warning only: no audit line.
+    assert logs.messages == [f"databricks_caller_unknown tool={name}" for name, _ in CLIENT_CALLS]
 
 
 def test_run_sql_returns_failed_payload_on_network_errors() -> None:
@@ -645,26 +695,60 @@ def test_search_and_describe_tools_run_as_the_app() -> None:
         assert tools.client_hosts == [tools.run_workspace.host] * 2
 
 
-def test_default_factory_uses_the_given_warehouse() -> None:
-    workspace = SimpleNamespace(statement_execution=object())
-    settings = _settings(databricks_sql_timeout_seconds=7, databricks_sql_poll_interval_seconds=2)
-    client = default_statement_client_factory(settings)(workspace, "wh-claims")
+def test_sql_uses_the_workspace_timeouts() -> None:
+    """The default factory: the workspace's warehouse, SQL timeout and poll interval."""
+    workspace_client = SimpleNamespace(statement_execution=object())
+    workspace = _workspace(limits=Limits(sql_timeout_seconds=7, sql_poll_interval_seconds=2))
+    client = default_statement_client_factory(_settings())(workspace_client, workspace)
     assert isinstance(client, StatementClient)
-    assert (client._warehouse_id, client._timeout_s, client._poll_interval_s) == ("wh-claims", 7, 2)
+    assert (client._warehouse_id, client._timeout_s, client._poll_interval_s) == ("wh-1", 7, 2)
+
+
+def test_factory_picks_cluster_client_for_cluster_workspace() -> None:
+    """A workspace with ``sql_cluster_id`` runs SQL on that cluster, with its limits."""
+    workspace_client = SimpleNamespace(
+        statement_execution=object(), clusters=object(), command_execution=object()
+    )
+    workspace = dataclasses.replace(
+        _workspace(limits=Limits(sql_timeout_seconds=7, sql_poll_interval_seconds=2)),
+        sql_warehouse_id=None,
+        sql_cluster_id="c-1",
+    )
+    make = default_statement_client_factory(_settings())
+    client = make(workspace_client, workspace, {"app": "x"})
+    assert isinstance(client, ClusterStatementClient)
+    assert (client._cluster_id, client._timeout_s, client._poll_interval_s) == ("c-1", 7, 2)
+    assert isinstance(make(workspace_client, _workspace()), StatementClient)
+
+
+def test_cluster_starting_is_reported_to_the_model() -> None:
+    client = FakeStatementClient(StatementResult("cluster_starting"))
+    out = json.loads(asyncio.run(run_query(client, "SELECT 1", scope=OPEN, max_rows_to_model=2)))
+    assert out == {
+        "status": "cluster_starting",
+        "message": (
+            "The Databricks cluster was stopped and is starting. Tell the user to try again "
+            "in a few minutes; do not retry now."
+        ),
+    }
+
+
+def test_waiting_text_is_compute_neutral() -> None:
+    assert WAITING == "Waiting for Databricks compute to start…"
 
 
 def test_build_databricks_tools() -> None:
     """Built with or without a workspace: the access-control file names them either way."""
 
-    expected = [*TOOL_NAMES, "find_failed_runs", "explain_run", "list_workspaces"]
+    expected = [*TOOL_NAMES, "find_failed_runs", "explain_run", "list_workspaces", "switch_workspace"]
     assert [t.name for t in build_databricks_tools(_settings())] == expected
     # Real Settings, with local dev auth.
-    mapping = '{"dev": {"host": "https://adb-1.azuredatabricks.net", "sql_warehouse_id": "w"}}'
-    env = {"AGENT_AUTH_MODE": "local", "APP_ENV": "local", "DATABRICKS_WORKSPACE_MAPPING": mapping}
-    for unmapped in ({}, {"DATABRICKS_WORKSPACE_MAPPING": "{}"}):
-        with patched_env({**env, **unmapped}):
+    one = {"dev": {"host": "https://adb-1.azuredatabricks.net", "sql_warehouse_id": "w"}}
+    env = {"AGENT_AUTH_MODE": "local", "APP_ENV": "local"}
+    for data in ({"scope": "s/.default", "workspaces": one}, {"workspaces": {}}, None):
+        with databricks_config(data, env):
             names = [t.name for t in build_databricks_tools(Settings(_env_file=None))]
-        assert names == expected, (unmapped, names)
+        assert names == expected, (data, names)
 
 
 TWO_WORKSPACES = {
@@ -737,6 +821,62 @@ def test_sql_tools_unavailable_workspace_payload() -> None:
                 assert out == expected, (configurable, name, out)
                 assert "workspace" not in out, out
             assert tools.untouched()
+
+
+def test_access_wording_is_mode_neutral() -> None:
+    """One wording for both auth modes: it names neither the user nor the assistant."""
+
+    assert sql_tools.ERROR_MESSAGES["permission_or_not_found"] == (
+        "The table doesn't exist or the Databricks access used here can't read it. Tell the "
+        "user a Databricks admin can grant access; do not try other tables. Details: {detail}"
+    )
+    assert sql_tools.ERROR_MESSAGES["permission_denied"] == (
+        "The Databricks access used here can't use the SQL warehouse, the cluster or the "
+        "workspace. Tell the user to ask a Databricks admin for access; do not retry."
+    )
+    message = json.loads(sql_tools._error("permission_denied", None))["message"]
+    assert message == sql_tools.ERROR_MESSAGES["permission_denied"]
+
+
+# -- routing -------------------------------------------------------------------------
+
+OTHER_WORKSPACE_TABLE = "ops_raw_dev.s.t"
+
+
+def test_describe_table_never_routes_on_its_argument() -> None:
+    """A tool argument is model-written: it must not switch the run's workspace (or drop
+    the user's selection). Only the user's own message routes a run."""
+    with routed_run(ROUTING_INDEX, results=[TRIPS_INFO, ok([["1"]])]) as run:
+        tool = run.tools(build_sql_tools, _settings())["describe_table"]
+        out = json_result(tool.ainvoke({"full_name": OTHER_WORKSPACE_TABLE}))
+        assert out["workspace"] == "Dev" and "routed_from" not in out, out
+        assert run.warehouses == ["wh-dev"] and run.index_calls == 0, run
+        assert run.hosts == ["https://adb-1.azuredatabricks.net"], run.hosts
+        assert routing.current_routing() is None
+
+
+def test_run_sql_never_routes_on_its_query() -> None:
+    """SQL is model-written: a query naming another workspace's catalog runs in the chat's
+    workspace, and the run stays unrouted."""
+    with routed_run(ROUTING_INDEX, results=[ok([["1"]])]) as run:
+        tool = run.tools(build_sql_tools, _settings())["run_sql"]
+        out = json_result(tool.ainvoke({"query": f"SELECT n FROM {OTHER_WORKSPACE_TABLE}"}))
+        assert out["status"] == "completed", out
+        assert out["workspace"] == "Dev" and "routed_from" not in out, out
+        assert run.warehouses == ["wh-dev"] and run.index_calls == 0, run
+        assert run.hosts == ["https://adb-1.azuredatabricks.net"], run.hosts
+        assert routing.current_routing() is None
+
+
+def test_a_routed_run_describes_in_the_routed_workspace() -> None:
+    with routed_run(ROUTING_INDEX, results=[TRIPS_INFO, ok([["1"]])], routed=True) as run:
+        tool = run.tools(build_sql_tools, _settings())["describe_table"]
+        out = json_result(tool.ainvoke({"full_name": OTHER_WORKSPACE_TABLE}))
+        assert out["status"] == "completed", out
+        assert out["workspace"] == "dbw-ops" and "routed_from" not in out, out
+        assert run.warehouses == ["wh-rpl"], run.warehouses
+        assert run.hosts == ["https://adb-2.azuredatabricks.net"], run.hosts
+        assert run.index_calls == 0, run
 
 
 if __name__ == "__main__":

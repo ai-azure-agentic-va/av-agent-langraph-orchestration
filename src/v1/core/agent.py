@@ -467,6 +467,15 @@ def _resolve_max_input_tokens(model: BaseChatModel) -> int:
     return _DEFAULT_MAX_INPUT_TOKENS
 
 
+def _settings_to_set(name: str) -> str:
+    """What to set to register subagent ``name``: its resource setting or, for the
+    databricks-agent with a workspace mapped, the auth settings still missing."""
+
+    if name == "databricks-agent" and settings.databricks_auth_missing:
+        return ", ".join(settings.databricks_auth_missing)
+    return RESOURCE_SETTINGS.get(name, "its resource")
+
+
 def _registered_subagents(policy: AccessPolicy) -> list[dict[str, Any]]:
     """The subagents to register: configured here and on in the access-control file.
 
@@ -484,7 +493,7 @@ def _registered_subagents(policy: AccessPolicy) -> list[dict[str, Any]]:
                 "Subagent %r is on in the access-control file but NOT registered: set %s "
                 "to enable it. Its questions will fall through to the orchestrator's tools.",
                 name,
-                RESOURCE_SETTINGS.get(name, "its resource"),
+                _settings_to_set(name),
             )
     blocked = set(policy.global_policy.blocked_tools)
     registered = [

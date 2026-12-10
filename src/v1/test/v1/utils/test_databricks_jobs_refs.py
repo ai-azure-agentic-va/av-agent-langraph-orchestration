@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from databricks_test_support import run_tests
 
-from v1.core.tools.databricks.jobs.refs import link_host, parse_job_id, parse_run_ref
+from v1.core.tools.databricks.jobs.refs import is_job_link, link_host, parse_job_id, parse_run_ref
 
 HOST = "https://adb-123.azuredatabricks.net"
 
@@ -56,6 +56,31 @@ def test_urls_need_a_known_host() -> None:
 def test_job_id_or_name() -> None:
     assert parse_job_id(" 42 ") == 42
     assert parse_job_id("nightly claims load") is None
+
+
+def test_job_link_is_a_job_id_on_this_workspace() -> None:
+    """A job page link (``/jobs/<job_id>``) on the chat's workspace gives its job ID."""
+
+    for text in (
+        f"{HOST}/jobs/512345678901234?o=2345678901234567",
+        f"{HOST}/jobs/512345678901234/",
+        " https://ADB-123.azuredatabricks.net/jobs/512345678901234 ",
+    ):
+        assert parse_job_id(text, HOST) == 512345678901234, text
+    for text, host in (
+        ("https://adb-999.azuredatabricks.net/jobs/42", HOST),  # another workspace
+        (f"{HOST}/jobs/42", None),  # no known host
+        ("http://adb-123.azuredatabricks.net/jobs/42", HOST),  # not https
+        (f"{HOST}/jobs/42/runs/7", HOST),  # a run link
+        (f"{HOST}/jobs/abc", HOST),
+    ):
+        assert parse_job_id(text, host) is None, text
+
+
+def test_is_job_link() -> None:
+    assert is_job_link("https://adb-999.azuredatabricks.net/jobs/42?o=1")
+    for text in ("42", f"{HOST}/jobs/42/runs/7", f"{HOST}/?o=1#job/42/run/7", "nightly load"):
+        assert not is_job_link(text), text
 
 
 def test_link_host() -> None:

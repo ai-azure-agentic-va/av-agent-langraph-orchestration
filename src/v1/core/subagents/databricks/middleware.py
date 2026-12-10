@@ -4,7 +4,12 @@ On every model call of the databricks-agent, this middleware appends to its syst
 for the run's resolved workspace (:func:`v1.core.tools.databricks.run_workspace.run_workspace`):
 the workspace's label; :data:`JOBS_OFF_NOTE` when job lookup is off there; then either
 :data:`TABLES_DROPPED_NOTE` (the selection belongs to another workspace) or a note naming the
-tables the web client sent as ``configurable["databricks_tables"]``.
+tables the web client sent as ``configurable["databricks_tables"]``. A run the
+``switch_workspace`` tool moved to the workspace owning a table's catalog gets
+:data:`ROUTED_NOTE` instead of the label, and one moved to a workspace by name (in this run or
+earlier in the chat) gets :data:`NAMED_NOTE`; the chat's selection never applies there, so a
+sent selection gets :data:`TABLES_DROPPED_NOTE`. Every model call reads the run's workspace
+afresh, so the call after a switch already sees it.
 
 The notes are hints only: the tools enforce the workspace and the selection themselves.
 Nothing is added when the chat's workspace is unavailable. Appended at the end of the system
@@ -20,6 +25,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
 
+from v1.core.tools.databricks.routing import BY_TABLE, current_routing
 from v1.core.tools.databricks.run_workspace import run_workspace
 from v1.core.tools.databricks.sql.scope import format_name
 from v1.core.tools.databricks.sql.selection import run_scope, selection_dropped
@@ -28,6 +34,20 @@ from v1.core.tools.databricks.workspace_mapping import WorkspaceUnavailable
 # ``run_workspace`` is looked up on this module at call time so tests can replace it.
 
 WORKSPACE_NOTE = "Databricks workspace for this chat: {label}."
+# Used instead of WORKSPACE_NOTE when the run was routed to another workspace: the one
+# place a routed run is announced (tool answers name only their workspace).
+ROUTED_NOTE = (
+    "Databricks workspace for this run: {label} (switched from the chat's {chat}: the "
+    "table's catalog {catalog} is there). Say so after the bold label, e.g. "
+    "\"**In {label}** (switched from {chat}, where this table isn't), ...\"."
+)
+# Used instead of WORKSPACE_NOTE after a switch by name, in this run or earlier in the chat.
+NAMED_NOTE = (
+    "Databricks workspace for this run: {label} (switched from the chat's {chat} because "
+    "the user asked for {label}; it stays on {label} until switched again). "
+    "Use {label} for everything in this run. Say so after the bold label, e.g. "
+    "\"**In {label}** (switched from {chat}), ...\"."
+)
 JOBS_OFF_NOTE = "Job lookup isn't enabled in this workspace; don't offer it."
 TABLES_DROPPED_NOTE = "No tables are selected for this workspace."
 SELECTION_NOTE = (
@@ -76,7 +96,19 @@ def databricks_notes() -> str | None:
         workspace, legacy_fallback = run_workspace()
     except WorkspaceUnavailable:
         return None
-    lines = [WORKSPACE_NOTE.format(label=workspace.label)]
+    routed = current_routing()
+    if routed is not None and routed.workspace.alias == routed.routed_from.alias:
+        routed = None  # switched back to the chat's own workspace
+    if routed is not None and routed.reason == BY_TABLE:
+        lines = [
+            ROUTED_NOTE.format(
+                label=workspace.label, chat=routed.routed_from.label, catalog=routed.catalog
+            )
+        ]
+    elif routed is not None:
+        lines = [NAMED_NOTE.format(label=workspace.label, chat=routed.routed_from.label)]
+    else:
+        lines = [WORKSPACE_NOTE.format(label=workspace.label)]
     if not workspace.jobs_enabled:
         lines.append(JOBS_OFF_NOTE)
     if selection_dropped(workspace, legacy_fallback):
@@ -111,6 +143,8 @@ class DatabricksMiddleware(AgentMiddleware):
 
 __all__ = [
     "JOBS_OFF_NOTE",
+    "NAMED_NOTE",
+    "ROUTED_NOTE",
     "SELECTION_NOTE",
     "SELECTION_NOTE_HIDDEN",
     "TABLES_DROPPED_NOTE",

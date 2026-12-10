@@ -70,10 +70,8 @@ class FakeJobsClient:
         in_window = [r for r in self.workflow_runs if start_ms <= (r.start_time or 0) <= end_ms]
         return in_window[:limit]
 
-    async def list_runs_started_between(
-        self, start_ms: int, end_ms: int, *, limit: int
-    ) -> list[BaseRun]:
-        self._record("list_runs_started_between", (start_ms, end_ms, limit))
+    async def list_submit_runs(self, start_ms: int, end_ms: int, *, limit: int) -> list[BaseRun]:
+        self._record("list_submit_runs", (start_ms, end_ms, limit))
         in_window = [r for r in self.started_runs if start_ms <= (r.start_time or 0) <= end_ms]
         return in_window[:limit]
 

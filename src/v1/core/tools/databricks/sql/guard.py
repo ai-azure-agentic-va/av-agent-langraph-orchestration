@@ -1,6 +1,7 @@
 """Checks model-written SQL before it reaches the warehouse. Pure: no I/O.
 
-Unity Catalog grants to the app are the real boundary (every statement runs as the app).
+The signed-in user's Unity Catalog grants are the real boundary (every statement runs as the
+user).
 This is defence in depth: exactly one read-only query, no risky built-in functions, and every
 table inside the allowlist when one is configured. Anything that can't be parsed is rejected.
 """

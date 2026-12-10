@@ -812,7 +812,37 @@ async def authenticate(
             detail = f"Unauthorized:{token_fingerprint(authorization)}"
         raise auth.exceptions.HTTPException(status_code=401, detail=detail) from exc
     logger.debug("JWT auth ok: identity=%s mode=%s", principal.identity, principal.auth_mode)
+    await _keep_databricks_token(principal, authorization)
     return principal.to_langgraph_user()
+
+
+async def _keep_databricks_token(
+    principal: AuthenticatedPrincipal, authorization: str | None
+) -> None:
+    """Keep a Databricks token (OBO) for a JWT caller allowed the databricks-agent, in
+    ``v1.core.tools.databricks.user_tokens``, never in the principal. Best-effort: nothing
+    here can fail sign-in."""
+
+    if principal.auth_mode != "jwt":
+        return
+    try:
+        # Lazy: keeps v1.core out of this module's imports (see _access_policy).
+        from v1.core.config import get_settings
+        from v1.core.tools.databricks import user_tokens
+        from v1.core.tools.databricks.workspace_mapping import DATABRICKS_SUBAGENT_NAME
+
+        if not (user_tokens.stores_tokens() and get_settings().databricks_configured):
+            return
+        if user_tokens.settled(principal.identity):
+            return
+        policy = _access_policy()
+        if policy is None or DATABRICKS_SUBAGENT_NAME not in policy.resolve(principal.groups).subagents:
+            return
+        assertion = _extract_bearer_token(authorization)
+    except Exception as exc:  # noqa: BLE001 - sign-in must not fail because of Databricks
+        logger.warning("databricks_obo_skipped error=%s", type(exc).__name__)
+        return
+    await user_tokens.refresh_on_sign_in(principal.identity, assertion)
 
 
 # Thread ownership filters: bind every thread (and its runs) to the caller's

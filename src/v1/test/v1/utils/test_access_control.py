@@ -46,6 +46,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args
+from unittest.mock import PropertyMock, patch
 
 from deepagents.middleware.filesystem import FsToolName
 from deepagents.middleware.subagents import (
@@ -66,7 +67,7 @@ import v1.core.agent as agent_mod
 import v1.core.middlewares.access_control as ac
 import v1.core.tools.ai_search.ai_search as ais
 from v1.core.access_catalog import FILE_TOOLS, access_catalog
-from v1.core.config import get_settings
+from v1.core.config import Settings, get_settings
 from v1.core.middlewares.access_control import (
     ORCHESTRATOR,
     TASK_TOOL_NAME,
@@ -1210,14 +1211,22 @@ def test_the_build_fails_on_a_name_the_backend_does_not_have() -> None:
         agent_mod.get_access_policy = saved
 
 
-def _registered(policy: AccessPolicy, configured: list[dict]) -> tuple[list[dict], list[str]]:
-    """The subagents the build registers where ``configured`` are configured, and the
-    warnings it logs."""
+def _registered(
+    policy: AccessPolicy, configured: list[dict], *, auth_missing: Iterable[str] = ()
+) -> tuple[list[dict], list[str]]:
+    """The subagents the build registers where ``configured`` are configured and the
+    Databricks auth settings ``auth_missing`` are missing, and the warnings it logs."""
 
     saved = agent_mod.CONFIGURED_SUBAGENTS
     agent_mod.CONFIGURED_SUBAGENTS = configured
     try:
-        with _logged(logger=agent_mod.logger) as warnings:
+        with (
+            patch.object(
+                Settings, "databricks_auth_missing", new_callable=PropertyMock,
+                return_value=list(auth_missing),
+            ),
+            _logged(logger=agent_mod.logger) as warnings,
+        ):
             registered = agent_mod._registered_subagents(policy)
     finally:
         agent_mod.CONFIGURED_SUBAGENTS = saved
@@ -1236,11 +1245,28 @@ def test_a_subagent_is_registered_where_it_is_configured_and_on() -> None:
     assert warnings == [
         (
             f"Subagent {_DATABRICKS!r} is on in the access-control file but NOT registered: "
-            "set DATABRICKS_WORKSPACE_MAPPING to enable it. Its questions will fall through to "
-            "the orchestrator's tools."
+            "set a workspace in DATABRICKS_CONFIG to enable it. Its questions will fall "
+            "through to the orchestrator's tools."
         ),
         f"Subagent {_ADLS!r} is registered but the access-control file grants it to no one.",
     ]
+
+
+def test_the_databricks_warning_names_the_auth_settings_missing() -> None:
+    """With a workspace in DATABRICKS_CONFIG, it is the missing OBO credentials that leave
+    it out."""
+
+    policy = _policy({_TEAM_A: _group("TEAM-A", 100, subagents={_DATABRICKS: []})}, _global())
+    _, warnings = _registered(
+        policy,
+        [SERVICENOW_SUBAGENT],
+        auth_missing=["ENTRA_TENANT_ID", "ENTRA_CLIENT_SECRET"],
+    )
+    assert (
+        f"Subagent {_DATABRICKS!r} is on in the access-control file but NOT registered: "
+        "set ENTRA_TENANT_ID, ENTRA_CLIENT_SECRET to enable it. Its questions will fall through to the orchestrator's "
+        "tools."
+    ) in warnings
 
 
 def test_a_registered_subagent_enforces_the_grant_itself() -> None:
@@ -1268,23 +1294,21 @@ def test_a_caller_without_databricks_never_builds_its_client() -> None:
     """A group not granted databricks-agent never reaches the app's Databricks client,
     though the same delegation does for a caller granted it."""
 
+    from databricks_test_support import databricks_session
+
     import v1.core.tools.databricks.sql.tools as sql_tools
-    from v1.core.tools.databricks import client as databricks_client
     from v1.core.tools.databricks.sql.scope import DataScope
+    from v1.core.config import Limits
     from v1.core.tools.databricks.workspace_mapping import Workspace
 
-    hosts: list[str] = []
-
-    async def app_workspace_client(host: str) -> object:
-        hosts.append(host)
+    def stop(host: str) -> object:
         raise RuntimeError("stop here")
 
     workspace = Workspace(alias="main", label="Databricks", host="https://ws",
                           sql_warehouse_id="wh", data_allowlist=None, scope=DataScope(),
-                          jobs_enabled=True)
-    settings = SimpleNamespace(databricks_sql_timeout_seconds=5,
-                               databricks_sql_poll_interval_seconds=1,
-                               databricks_sql_max_rows_to_model=5)
+                          jobs_enabled=True,
+                          limits=Limits(sql_timeout_seconds=5, sql_max_rows_to_model=5))
+    settings = SimpleNamespace()
     [run_sql] = [t for t in sql_tools.build_sql_tools(settings) if t.name == "run_sql"]
     user = {"identity": "user:a"}
 
@@ -1299,25 +1323,21 @@ def test_a_caller_without_databricks_never_builds_its_client() -> None:
             _TEAM_B: _group("TEAM-B", 100, subagents={_SERVICENOW: [], _DATABRICKS: ["run_sql"]}),
         }
     )
-    saved = (sql_tools.app_workspace_client, sql_tools.run_workspace,
-             databricks_client.get_config)
-    sql_tools.app_workspace_client = app_workspace_client
-    sql_tools.run_workspace = lambda: (workspace, False)
-    databricks_client.get_config = lambda: {"configurable": {"langgraph_auth_user": user}}
-    try:
+
+    with (
+        databricks_session(user=user, build=stop) as seen,
+        patch.object(sql_tools, "run_workspace", lambda: (workspace, False)),
+    ):
         for group, reached in ((_TEAM_A, False), (_TEAM_B, True)):
-            hosts.clear()
+            seen["hosts"].clear()
             with _caller(policy, group):
                 out = asyncio.run(
                     AccessControlMiddleware(ORCHESTRATOR, task_subagents=roster).awrap_tool_call(
                         _delegation(_DATABRICKS, "call_30"), delegate
                     )
                 )
-            assert (hosts == ["https://ws"]) is reached, (group, hosts)
+            assert (seen["hosts"] == ["https://ws"]) is reached, (group, seen["hosts"])
             assert isinstance(out, ToolMessage) is not reached, (group, out)
-    finally:
-        (sql_tools.app_workspace_client, sql_tools.run_workspace,
-         databricks_client.get_config) = saved
 
 
 # -- the real agent -------------------------------------------------------------

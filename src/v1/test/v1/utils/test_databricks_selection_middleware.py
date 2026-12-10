@@ -12,7 +12,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from typing import Any
 
-from databricks_test_support import run_tests
+from databricks_test_support import routed_to, run_tests
 from langchain_core.messages import SystemMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
@@ -269,6 +269,100 @@ def test_async_path_adds_the_note() -> None:
     assert request.system_message.text == _with_notes(
         SELECTION_NOTE.format(tables="samples.nyctaxi.trips")
     )
+
+
+
+def test_notes_say_switched() -> None:
+    """A routed run names the routed workspace and the chat's it moved from, and says how to
+    tell the user; the chat's selection doesn't apply there (TABLES_DROPPED_NOTE), even when
+    it was picked in the routed workspace itself."""
+
+    from v1.core.subagents.databricks.middleware import ROUTED_NOTE
+
+    assert ROUTED_NOTE == (
+        "Databricks workspace for this run: {label} (switched from the chat's {chat}: the "
+        "table's catalog {catalog} is there). Say so after the bold label, e.g. "
+        '"**In {label}** (switched from {chat}, where this table isn\'t), ...".'
+    )
+    dev = Workspace(
+        alias="dev", label="Dev", host="https://adb-1.azuredatabricks.net",
+        sql_warehouse_id="w", data_allowlist=None, scope=DataScope(), jobs_enabled=True,
+    )
+    rpl = Workspace(
+        alias="dbw-ops", label="dbw-ops", host="https://adb-2.azuredatabricks.net",
+        sql_warehouse_id="w", data_allowlist=None, scope=DataScope(), jobs_enabled=False,
+    )
+    saved = ds.run_workspace, dw.workspaces
+    ds.run_workspace = rw.run_workspace  # the real resolver: routed, it returns RPL
+    dw.workspaces = lambda: (dev, rpl)
+    for picked_in in ("dev", "dbw-ops"):
+        token = var_child_runnable_config.set(
+            {
+                "metadata": {"run_id": "r-notes"},
+                "configurable": {
+                    "databricks_workspace": "dev",
+                    "databricks_tables_workspace": picked_in,
+                    "databricks_tables": ["ops_raw_dev.s.t"],
+                },
+            }
+        )
+        try:
+            with routed_to("r-notes", rpl, dev):
+                notes = databricks_notes()
+            assert notes is not None and notes.startswith(
+                "Databricks workspace for this run: dbw-ops (switched from the chat's Dev: "
+                "the table's catalog ops_raw_dev is there)."
+            ), notes
+            assert notes == "\n".join(
+                [
+                    "Databricks workspace for this run: dbw-ops (switched from the chat's Dev: "
+                    "the table's catalog ops_raw_dev is there). Say so after the bold label, "
+                    'e.g. "**In dbw-ops** (switched from Dev, where this table isn\'t), ...".',
+                    JOBS_OFF_NOTE,
+                    TABLES_DROPPED_NOTE,
+                ]
+            ), (picked_in, notes)
+        finally:
+            var_child_runnable_config.reset(token)
+    ds.run_workspace, dw.workspaces = saved
+
+
+def test_notes_say_switched_to_named_workspace() -> None:
+    """A run switched to a workspace the user named gets NAMED_NOTE, not ROUTED_NOTE."""
+
+    import v1.core.tools.databricks.routing as routing
+    from v1.core.subagents.databricks.middleware import NAMED_NOTE
+
+    dev = Workspace(
+        alias="dev", label="Dev", host="https://adb-1.azuredatabricks.net",
+        sql_warehouse_id="w", data_allowlist=None, scope=DataScope(), jobs_enabled=True,
+    )
+    rpl = Workspace(
+        alias="dbw-ops", label="dbw-ops", host="https://adb-2.azuredatabricks.net",
+        sql_warehouse_id="w", data_allowlist=None, scope=DataScope(), jobs_enabled=True,
+    )
+    saved = ds.run_workspace, dw.workspaces
+    ds.run_workspace = rw.run_workspace
+    dw.workspaces = lambda: (dev, rpl)
+    token = var_child_runnable_config.set(
+        {"metadata": {"run_id": "r-named"}, "configurable": {"databricks_workspace": "dev"}}
+    )
+    try:
+        for reason in (routing.BY_NAME, routing.BY_THREAD):
+            with routed_to("r-named"):
+                routing.set_routing("r-named", routing.Routing(rpl, dev, reason=reason))
+                notes = databricks_notes()
+            assert notes == NAMED_NOTE.format(label="dbw-ops", chat="Dev"), (reason, notes)
+            assert "the user asked for dbw-ops" in notes and "catalog" not in notes, notes
+        # Switched back to the chat's own workspace: the plain note, no "switched".
+        for reason in (routing.BY_NAME, routing.BY_TABLE):
+            with routed_to("r-named"):
+                routing.set_routing("r-named", routing.Routing(dev, dev, catalog="main", reason=reason))
+                notes = databricks_notes()
+            assert notes == WORKSPACE_NOTE.format(label="Dev"), (reason, notes)
+    finally:
+        var_child_runnable_config.reset(token)
+        ds.run_workspace, dw.workspaces = saved
 
 
 if __name__ == "__main__":

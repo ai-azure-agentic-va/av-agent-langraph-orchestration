@@ -6,7 +6,8 @@ selection applies only to that workspace: when the run resolved another one (wor
 region often share a metastore, so the allowlist alone can't tell), or the caller's default
 stood in for a missing chat workspace, it is ignored as if no tables were selected. The tables
 workspace is read by the same rule as the chat's (``canonical_alias``): missing (an old UI),
-``default``, blank or malformed names no workspace, so it never matches.
+``default``, blank or malformed names no workspace, so it never matches. A run routed to
+another workspace (:mod:`v1.core.tools.databricks.routing`) ignores the selection too.
 
 A selection only ever narrows the workspace's `DataScope`: an empty one means the workspace's
 scope, and an invalid one is rejected (never widened). The client is not trusted, so every
@@ -17,6 +18,7 @@ import logging
 
 from langgraph.config import get_config
 
+from v1.core.tools.databricks.routing import current_routing
 from v1.core.tools.databricks.workspace_mapping import Workspace, WorkspaceUnavailable, canonical_alias
 from v1.core.tools.databricks.sql.scope import OUTSIDE_SCOPE, DataScope, format_name, table_parts
 
@@ -50,7 +52,13 @@ def _configurable() -> dict:
 
 
 def _ignored_reason(configurable: dict, workspace: Workspace, legacy_fallback: bool) -> str | None:
-    """Why the run's selection doesn't apply to ``workspace``, or None when it does."""
+    """Why the run's selection doesn't apply to ``workspace``, or None when it does.
+
+    A routed run never uses the chat's selection, even one picked in the routed workspace:
+    only that workspace's own scope applies.
+    """
+    if current_routing() is not None:
+        return "routed"
     if legacy_fallback:
         return "legacy_fallback"
     try:

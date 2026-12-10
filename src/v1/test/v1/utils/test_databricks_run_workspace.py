@@ -14,17 +14,17 @@ import contextlib
 import json
 from typing import Any
 
-from databricks_test_support import run_tests
+from databricks_test_support import routed_to, run_tests, valid_workspace
 
 import v1.core.tools.databricks.run_workspace as rw
 from v1.core.tools.databricks.workspace_mapping import (
     WORKSPACE_UNAVAILABLE_MESSAGE,
-    Workspace,
     WorkspaceUnavailable,
-    validate_entry,
 )
+from v1.core.tools.databricks.routing import Routing, set_routing
 from v1.core.tools.databricks.run_workspace import (
     WORKSPACE_KEY,
+    chat_workspace,
     run_workspace,
     workspace_unavailable_payload,
 )
@@ -34,12 +34,6 @@ TWO = {
     "claims": {"host": "https://adb-claims.azuredatabricks.net", "sql_warehouse_id": "w1"},
     "shared": {"host": "https://adb-shared.azuredatabricks.net", "sql_warehouse_id": "w2"},
 }
-
-
-def _workspace(alias: str, entry: dict[str, Any]) -> Workspace:
-    ws = validate_entry(alias, entry)
-    assert isinstance(ws, Workspace), (alias, ws)
-    return ws
 
 
 @contextlib.contextmanager
@@ -57,7 +51,7 @@ def _run(
         return {"configurable": configurable}
 
     saved = rw.get_config
-    set_workspaces(tuple(_workspace(a, e) for a, e in workspaces.items()))
+    set_workspaces(tuple(valid_workspace(a, e) for a, e in workspaces.items()))
     rw.get_config = fake_get_config
     try:
         yield
@@ -113,6 +107,17 @@ def test_run_workspace_stale_alias_refused() -> None:
     for configurable in ({}, {WORKSPACE_KEY: "claims"}):
         with _run(configurable, workspaces={}):
             _refused()
+
+
+def test_chat_workspace_ignores_routing() -> None:
+    claims, shared = valid_workspace("claims", TWO["claims"]), valid_workspace("shared", TWO["shared"])
+    with _run({WORKSPACE_KEY: "claims"}), routed_to("run-7"):
+        assert run_workspace() == chat_workspace() == (claims, False)
+        set_routing("run-7", Routing(workspace=shared, routed_from=claims, catalog="c"))
+        assert run_workspace() == (shared, False)
+        assert chat_workspace() == (claims, False)
+        set_routing("run-7", None)
+        assert run_workspace() == (claims, False)
 
 
 def test_workspace_unavailable_payload() -> None:

@@ -41,6 +41,36 @@ integration credentials — are supplied via environment variables, loaded from 
 `.env` file at startup. No client- or environment-specific values are committed
 to the source tree.
 
+### Chat model: Azure OpenAI or Claude
+
+The backend uses the Azure OpenAI deployment in `AZURE_OPENAI_CHAT_DEPLOYMENT` by
+default. To run it on a Claude (Anthropic) model instead:
+
+1. Deploy the Claude model (for example `claude-sonnet-5-5`) in the same Azure AI
+   Foundry resource that `AZURE_OPENAI_ENDPOINT` points to. No API key is needed:
+   the backend signs in with the identity it already uses for Azure OpenAI.
+2. Make sure that identity has the **Cognitive Services User** role on the
+   resource (the role Claude was verified with).
+3. Set `AI_LLM_PROVIDER=anthropic` and `ANTHROPIC_MODEL=<the Claude deployment's name>`,
+   then redeploy. Every model call (answers, summaries, the turn overview, the
+   safety classifier) then goes to Claude.
+
+To switch back, set `AI_LLM_PROVIDER=azure_openai` (the default) and redeploy.
+
+### Upgrading to 3.14.0
+
+- **Databricks:** `DATABRICKS_CONFIG` replaces `DATABRICKS_WORKSPACE_MAPPING` and the
+  `DATABRICKS_SQL_*` / `DATABRICKS_JOBS_TIMEOUT_SECONDS` variables, which are no longer
+  read. It is one JSON object: `auth_mode` (`obo` runs calls as the signed-in user,
+  `app` as the backend's identity), `scope` (`2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default`,
+  the Azure Databricks resource) and `workspaces`, each with a `label`, a `host` and
+  either a `sql_warehouse_id` or a `sql_cluster_id`; optional `sql` / `jobs` blocks set
+  timeouts and row limits. Left unset, the Databricks agent stays off.
+- **Access control:** grant the new Databricks tool `switch_workspace` in
+  `config/access-control.<env>.json` to the groups that have the other Databricks
+  tools (`make access-editor` lists it).
+- **Claude** is optional; see above.
+
 ## Access control
 
 Which subagents and tools each user gets is set per environment in a JSON file,

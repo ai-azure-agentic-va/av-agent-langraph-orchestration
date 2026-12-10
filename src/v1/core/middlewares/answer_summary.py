@@ -17,6 +17,11 @@ pointer to the hidden answer ('see above'), more than six record IDs, and a summ
 reading longer than half the answer (a near-copy of a list saves the reader nothing).
 An answer under 2,000 characters gets none, and so does one whose summary fails or
 times out.
+
+An answer over 800 tokens always gets one, and with it View details: a screen of
+text is what the summary is for. Its summary is kept less what the checks object
+to (a link the answer does not have, a pointer to the hidden answer), and when the
+call fails or nothing is left, the answer's opening paragraph stands in.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.config import get_stream_writer
 from langgraph.constants import TAG_NOSTREAM
 
@@ -62,6 +68,12 @@ _POINTER = re.compile(
 
 # A shorter answer reads at a glance: no summary, no call.
 _MIN_ANSWER_CHARS = 2000
+# An answer over this many tokens always gets a summary, whatever the checks
+# below make of the one written. Counted as the app counts its context
+# (count_tokens_approximately): no tokenizer to fetch, no network call.
+_ALWAYS_SUMMARIZED_TOKENS = 800
+# The opening paragraph that stands in for a summary, at most this many words.
+_LEAD_WORDS = 60
 _MAX_QUESTION_CHARS = 2000
 # The whole written summary, streamed as it comes. 10 s was short: a summary whose
 # call waited 10 s for its first byte under load was lost.
@@ -149,6 +161,10 @@ def _relinked(summary: str, answer: str) -> str:
             if (label := labels.get(url)) is None:
                 continue
             before, after = line[: match.start()], line[match.start() + len(url) :]
+            # '<https://…>', an autolink: its brackets go with the URL, or the link
+            # shows as '< open run>'.
+            if before.endswith("<") and after.startswith(">"):
+                before, after = before[:-1], after[1:]
             introduced = _BEFORE_URL.search(before)
             if "(" in introduced.group() and after.startswith(")"):
                 after = after[1:]
@@ -161,6 +177,93 @@ def _relinked(summary: str, answer: str) -> str:
                 line = f"{before} {link}{after}" if before else f"{link}{after}"
         lines[index] = line
     return "\n".join(lines)
+
+
+def _tokens(text: str) -> int:
+    return count_tokens_approximately([AIMessage(content=text)], extra_tokens_per_message=0)
+
+
+# A list item's marker, kept when a sentence after it goes.
+_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+")
+_LETTER_OR_DIGIT = re.compile(r"[^\W_]")
+_PARENTHESIS = re.compile(r"[ \t]*\([^()\n]*\)")
+_SENTENCE_END = re.compile(r"(?<=[.!?])[ \t]+")
+
+
+def _without_pointers(summary: str) -> str:
+    """``summary`` less its pointers to the hidden answer: the parenthesis that
+    holds one, else its sentence, and a line left empty."""
+
+    kept = []
+    for line in summary.split("\n"):
+        if _POINTER.search(line):
+            line = _PARENTHESIS.sub(lambda m: "" if _POINTER.search(m[0]) else m[0], line)
+        if _POINTER.search(line):
+            item = _ITEM.match(line)
+            marker = item[0] if item else ""
+            sentences = _SENTENCE_END.split(line[len(marker) :])
+            body = " ".join(s for s in sentences if not _POINTER.search(s))
+            if not body.strip():
+                continue
+            line = marker + body
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _without_unknown_links(summary: str, answer: str) -> str:
+    """``summary`` less the links the answer does not have: a markdown link keeps
+    its label, a bare or <autolinked> URL goes."""
+
+    known = _links(answer)
+    summary = _LABELLED_LINK.sub(lambda m: m[0] if _trimmed(m[2]) in known else m[1], summary)
+    lines = summary.split("\n")
+    for index, line in enumerate(lines):
+        bare = [m for m in _BARE_URL.finditer(line) if not _inside(m.start(), line)]
+        for match in reversed(bare):
+            url = _trimmed(match.group())
+            if url in known:
+                continue
+            start, end = match.start(), match.start() + len(url)
+            if line[start - 1 : start] == "<" and line[end : end + 1] == ">":
+                start, end = start - 1, end + 1
+            line = line[:start].rstrip(" \t") + line[end:]
+        lines[index] = line
+    return "\n".join(lines)
+
+
+def _loosely_checked(summary: str, answer: str) -> str | None:
+    """``summary`` kept for an answer that must have one: less the ``[n]`` and the
+    links the answer does not have and its pointers to the answer. ``None`` when
+    nothing is left. Its record IDs and its length are not held against it."""
+
+    cited = {int(match[2]) for match in _CITATION_MARKER_RE.finditer(answer)}
+    summary = _strip_invalid_markers(summary, cited)
+    summary = _without_pointers(_without_unknown_links(summary, answer)).strip()
+    if not _LETTER_OR_DIGIT.search(_visible(summary)):
+        return None
+    return _relinked(summary, answer)
+
+
+def _lead(answer: str) -> str | None:
+    """The answer's opening paragraph (or first list item), cut to the sentences
+    that fit in _LEAD_WORDS words; ``None`` when it opens with no text."""
+
+    for block in re.split(r"\n[ \t]*\n", answer):
+        lines = [line.strip() for line in block.strip().split("\n") if line.strip()]
+        if not lines or lines[0].startswith(("|", "#", "```")):
+            continue
+        item = _ITEM.match(lines[0])
+        text = lines[0][item.end() :] if item else " ".join(lines)
+        if _LETTER_OR_DIGIT.search(text):
+            break
+    else:
+        return None
+    words = text.split()
+    if len(words) <= _LEAD_WORDS:
+        return text
+    cut = " ".join(words[:_LEAD_WORDS])
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    return cut[: end + 1] if end > 0 else f"{cut} …"
 
 
 def _teller(runtime: Any) -> Callable[[dict[str, Any]], None]:
@@ -202,13 +305,15 @@ class AnswerSummaryMiddleware(AgentMiddleware):
         if not isinstance(last, AIMessage) or last.tool_calls:
             return None
         answer = _FOLLOW_UP_HEADING.split(_content_to_text(last.content), maxsplit=1)[0].strip()
-        if len(answer) < _MIN_ANSWER_CHARS:
+        always = _tokens(answer) > _ALWAYS_SUMMARIZED_TOKENS
+        if len(answer) < _MIN_ANSWER_CHARS and not always:
             return None
         question = _last_user_text(state)[:_MAX_QUESTION_CHARS]
         # The answer is done and nothing else on screen moves while it is summarized.
         tell = _teller(runtime)
         tell({"type": "summarizing"})
         summary: str | None = None
+        written = ""
         try:
             # Imported here: agent.py imports this module.
             from v1.core.agent import get_answer_summary_model
@@ -225,8 +330,17 @@ class AnswerSummaryMiddleware(AgentMiddleware):
                 timeout=_TIMEOUT_SECONDS,
             )
             summary = _checked(written, answer)
-        except Exception:  # incl. the timeout: the answer goes without a summary
-            logger.warning("Answer summary failed; the answer goes without one", exc_info=True)
+        except Exception:  # incl. the timeout: no summary written
+            logger.warning("Answer summary call failed", exc_info=True)
+        if summary is None and always:
+            # Over _ALWAYS_SUMMARIZED_TOKENS the answer is not shown whole.
+            loose = _loosely_checked(written, answer) if written else None
+            summary = loose or _lead(answer)
+            logger.info(
+                "Answer summary for a %d-token answer: %s",
+                _tokens(answer),
+                "kept less what the checks objected to" if loose else "the answer's opening",
+            )
         # What the UI shows from here: the checked summary, or nothing (the full answer).
         tell({"type": "summary", "text": summary or "", "done": True})
         if summary is None:

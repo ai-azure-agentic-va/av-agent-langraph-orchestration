@@ -1,4 +1,5 @@
-"""Tools for the databricks-agent subagent. Every Databricks call authenticates as the app."""
+"""Tools for the databricks-agent subagent. Every Databricks call runs as the
+signed-in user, or the app with ``auth_mode: "app"`` in DATABRICKS_CONFIG (see ``client``)."""
 
 from langchain_core.tools import BaseTool
 

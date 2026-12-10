@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 
-from databricks_test_support import captured_logs, run_tests
+from databricks_test_support import captured_logs, routed_to, run_tests
 
 from v1.core.tools.databricks.workspace_mapping import Workspace
 from v1.core.tools.databricks.sql import selection
@@ -230,6 +230,34 @@ def test_scope_uses_workspace_allowlist() -> None:
         except SelectionInvalid:
             return
     raise AssertionError("a selection outside the workspace allowlist was accepted")
+
+
+
+def test_selection_dropped_when_routed_even_if_picked_in_target() -> None:
+    """A routed run uses only the routed workspace's own scope: the chat's selection is
+    dropped, even when it was picked in the routed workspace itself."""
+
+    dev = _ws("dev", OPEN)
+    rpl = _ws("dbw-ops", DataScope.parse("ops_raw_dev"))
+    config = {
+        "metadata": {"run_id": "r-sel"},
+        "configurable": {
+            "databricks_workspace": "dev",
+            TABLES_WORKSPACE_KEY: "dbw-ops",
+            SELECTION_KEY: ["ops_raw_dev.s.t"],
+        },
+    }
+    with routed_to("r-sel", rpl, dev, config=config), _config(config), _logs() as messages:
+        assert run_selection(rpl, False) == []
+        assert selection_dropped(rpl, False)
+        assert run_scope(rpl, False) == ([], rpl.scope)
+    assert messages and all(
+        m == "databricks_selection_ignored reason=routed" for m in messages
+    ), messages
+    # Not routed: the same selection applies in the workspace it was picked in.
+    with routed_to("r-sel", config=config), _config(config):
+        assert run_selection(rpl, False) == ["ops_raw_dev.s.t"]
+        assert not selection_dropped(rpl, False)
 
 
 if __name__ == "__main__":

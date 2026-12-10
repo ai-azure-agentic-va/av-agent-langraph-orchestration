@@ -3,7 +3,8 @@ ACL cases removed).
 
 The plain functions (``explain_run``, ``find_failed_runs``) run against a fake ``JobsClient``
 that holds only what the client could see. The LangChain tools run with
-``app_workspace_client`` replaced through ``v1.core.tools.databricks.jobs.tools``, a stub
+``workspace_client`` and the token store (``user_tokens``) replaced through
+``v1.core.tools.databricks.client``, a stub
 Jobs API behind the real ``JobsClient`` and the caller given as the run's
 ``langgraph_auth_user``. No network.
 Runs standalone (``python test_databricks_jobs_tools.py``).
@@ -52,9 +53,10 @@ from databricks_jobs_fakes import (
     rendered,
 )
 from azure.core.exceptions import ClientAuthenticationError
-from databricks_test_support import captured_logs, platform_user, run_tests
+from databricks_test_support import captured_logs, databricks_session, run_tests
 
 import v1.core.tools.databricks.workspace_mapping as dw
+from v1.core.config import Limits
 import v1.core.tools.databricks.jobs.tools as jobs_tools
 from v1.core.tools.databricks import client as databricks_client
 from v1.core.tools.databricks.workspace_mapping import (
@@ -63,7 +65,7 @@ from v1.core.tools.databricks.workspace_mapping import (
     WorkspaceUnavailable,
 )
 from v1.core.tools.databricks import build_databricks_tools
-from v1.core.tools.databricks.jobs.client import JobsApiError, JobsClient
+from v1.core.tools.databricks.client import JobsApiError, JobsClient
 from v1.core.tools.databricks.jobs.details import run_details_block
 from v1.core.tools.databricks.jobs.locate import (
     HIDDEN_LINK_MESSAGE,
@@ -74,6 +76,8 @@ from v1.core.tools.databricks.jobs.reports import OUTPUT_EXPIRED, OUTPUT_UNREADA
 from v1.core.tools.databricks.jobs.tools import (
     ACCESS_REFUSED,
     ADF_DEFAULT_WINDOW_DAYS,
+    BAD_JOB_REF,
+    JOB_LINK_GIVEN,
     ADF_HINT,
     ADF_RUNS_NOT_FOUND,
     BAD_WINDOW,
@@ -156,14 +160,15 @@ def explained(fake, ref=str(RUN), now=NOW) -> dict:
 
 
 def test_messages() -> None:
+    # One wording for both auth modes: it names neither the user nor the assistant.
     assert RUN_NOT_FOUND == (
-        "Run not found, or this assistant doesn't have access to it. If this run was started "
-        "by an Azure Data Factory pipeline, ask about the pipeline instead."
+        "Run not found, or the Databricks access used here can't see it. If this run was "
+        "started by an Azure Data Factory pipeline, ask about the pipeline instead."
     )
     assert RUN_NOT_FOUND.endswith(ADF_HINT)
-    assert JOB_NOT_FOUND == "Job not found, or this assistant doesn't have access to it."
+    assert JOB_NOT_FOUND == "Job not found, or the Databricks access used here can't see it."
     assert ACCESS_REFUSED == (
-        "Databricks refused this assistant access to the workspace. Ask its admin to add the app."
+        "Databricks refused access to the workspace. A Databricks admin can grant it."
     )
     assert JOBS_DISABLED_MESSAGE == "Job lookup isn't enabled for {label}."
     assert FOUND_ELSEWHERE_NOTE == (
@@ -802,7 +807,7 @@ def test_adf_name_finds_the_failed_runs_data_factory_started_in_the_window() -> 
     assert out["runs_found"] == 3  # 1, 2 and the one that succeeded
     assert [r["run_id"] for r in out["failed_runs"]] == [2, 1], "newest first, failed only"
     assert out["failed_runs"][0]["run_url"] == f"{HOST}/jobs/9002/runs/2"
-    assert fake.calls == [("list_runs_started_between", (T0, T0 + HOUR, MAX_ADF_RUNS_SCANNED))]
+    assert fake.calls == [("list_submit_runs", (T0, T0 + HOUR, MAX_ADF_RUNS_SCANNED))]
     # Any case, and a name with the run's own ID still matches its run.
     assert find_adf(fake, job=ADF_NAME.lower())["runs_found"] == 3
     one = find_adf(fake, job=f"{ADF_NAME}_a1b2c3d4-0000-4000-8000-000000000002")
@@ -813,7 +818,7 @@ def test_adf_window_defaults_and_bad_bounds() -> None:
     fake = FakeJobsClient()
     assert find_adf(fake, after=None, before=None)["status"] == "not_found"
     assert fake.calls[-1] == (
-        "list_runs_started_between",
+        "list_submit_runs",
         (NOW - ADF_DEFAULT_WINDOW_DAYS * DAY, NOW, MAX_ADF_RUNS_SCANNED),
     )
     # A time without a zone is UTC; a date alone is its midnight.
@@ -832,7 +837,7 @@ def test_adf_name_with_no_run_in_the_window_is_not_found() -> None:
     # A job name never takes this path.
     fake.names[JOB] = "ADF style but a job"
     find(fake, "Nightly Load")
-    assert "list_runs_started_between" not in names(fake.calls[1:])
+    assert "list_submit_runs" not in names(fake.calls[1:])
 
 
 def test_adf_lookup_errors_and_logs_counts_only() -> None:
@@ -843,7 +848,7 @@ def test_adf_lookup_errors_and_logs_counts_only() -> None:
     [entry] = events(logs, "adf_runs_listed")
     assert fields(entry) == {"scanned": "1", "matched": "1", "failed": "1"}
     assert "pl_orders" not in rendered(logs)
-    fake.fail["list_runs_started_between"] = _wrapped(TemporarilyUnavailable("busy"))
+    fake.fail["list_submit_runs"] = _wrapped(TemporarilyUnavailable("busy"))
     assert find_adf(fake) == {"status": "error", "message": UNAVAILABLE}
 
 
@@ -855,15 +860,15 @@ def test_find_description_tells_how_to_find_a_data_factory_run() -> None:
 # wrappers: each call builds a JobsClient on the app's WorkspaceClient
 
 
-def _settings(**overrides: object) -> SimpleNamespace:
-    values = {
-        "databricks_jobs_timeout_seconds": 30,
-        "databricks_sql_timeout_seconds": 50,
-        "databricks_sql_poll_interval_seconds": 1,
-        "databricks_sql_max_rows_to_model": 50,
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+def _settings() -> SimpleNamespace:
+    """Stand-in settings (the tools read none of them: limits are the workspace's)."""
+
+    return SimpleNamespace()
+
+
+def _timed(seconds: float) -> Workspace:
+    """``RUN_WORKSPACE`` with a Jobs timeout of ``seconds``."""
+    return dataclasses.replace(RUN_WORKSPACE, limits=Limits(jobs_timeout_seconds=seconds))
 
 
 RUN_WORKSPACE = Workspace(
@@ -887,9 +892,8 @@ def labelled(status: str, message: str, workspace: str = LABEL) -> dict:
 
 
 class _Tools:
-    """Built job tools; replaces ``app_workspace_client`` with a stub Jobs API, runs as
-    ``user`` (``None``: outside a run, so no caller) and resolves the run to
-    ``RUN_WORKSPACE``."""
+    """Built job tools, through ``databricks_session``: each host's client is a stub Jobs
+    API, runs as ``user`` (``{}``: no caller) and resolves the run to ``RUN_WORKSPACE``."""
 
     def __init__(
         self,
@@ -897,41 +901,41 @@ class _Tools:
         fail_with: Exception | None = None,
         run_workspace: Workspace = RUN_WORKSPACE,
         configured: tuple[Workspace, ...] | None = None,
-        user: dict | None = CALLER,
-        **settings: object,
+        user: dict = CALLER,
+        kept_token: str | None = "user-token",
     ) -> None:
         self.workspace = StubWorkspace()
+        self.credential = kept_token
         # Per-host stubs (``on(host)``); a host with none uses ``self.workspace``.
         self.hosts: dict[str, StubWorkspace] = {}
         self.fail_hosts: dict[str, Exception] = {}
-        self.client_requests = 0
-        self.client_hosts: list[str] = []
 
-        async def fake_app_workspace_client(host: str) -> StubWorkspace:
-            self.client_requests += 1
-            self.client_hosts.append(host)
+        def build(host: str) -> StubWorkspace:
             if fail_with is not None:
                 raise fail_with
             if host in self.fail_hosts:
                 raise self.fail_hosts[host]
             return self.hosts.get(host, self.workspace)
 
-        self._saved = (
-            jobs_tools.app_workspace_client,
-            jobs_tools.run_workspace,
-            jobs_tools.workspaces,
-            databricks_client.get_config,
-        )
-        jobs_tools.app_workspace_client = fake_app_workspace_client
+        self._session = databricks_session(kept_token=kept_token, user=user, build=build)
+        self.seen = self._session.__enter__()
+        self._saved = (jobs_tools.run_workspace, jobs_tools.workspaces)
         jobs_tools.run_workspace = lambda: (run_workspace, False)
         shown = (run_workspace,) if configured is None else configured
         jobs_tools.workspaces = lambda: shown
-        if user is not None:
-            auth_user = platform_user(dict(user))
-            databricks_client.get_config = lambda: {
-                "configurable": {"langgraph_auth_user": auth_user}
-            }
-        self.by_name = {t.name: t for t in build_jobs_tools(_settings(**settings))}
+        self.by_name = {t.name: t for t in build_jobs_tools(_settings())}
+
+    @property
+    def client_hosts(self) -> list[str]:
+        return self.seen["hosts"]
+
+    @property
+    def client_requests(self) -> int:
+        return len(self.seen["hosts"])
+
+    @property
+    def credential_requests(self) -> int:
+        return len(self.seen["asked"])
 
     def on(self, host: str) -> StubWorkspace:
         """The stub Jobs API behind ``host``'s client."""
@@ -946,12 +950,8 @@ class _Tools:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        (
-            jobs_tools.app_workspace_client,
-            jobs_tools.run_workspace,
-            jobs_tools.workspaces,
-            databricks_client.get_config,
-        ) = self._saved
+        self._session.__exit__(None, None, None)
+        jobs_tools.run_workspace, jobs_tools.workspaces = self._saved
 
 
 CALLS = [(FIND_FAILED_RUNS, {"job": str(JOB)}), (EXPLAIN_RUN, {"run": str(RUN)})]
@@ -964,17 +964,18 @@ def test_build_jobs_tools_names_and_content_format() -> None:
         assert all(t.response_format == "content" for t in tools.by_name.values())
     sql_tools = ["search_tables", "describe_table", "run_sql"]
     names = [t.name for t in build_databricks_tools(_settings())]
-    assert names == [*sql_tools, *tools.by_name, "list_workspaces"], names
+    assert names == [*sql_tools, *tools.by_name, "list_workspaces", "switch_workspace"], names
 
 
 def test_job_tools_without_identity_return_sign_in() -> None:
     # Outside a run there is no langgraph_auth_user, so no caller: no client is built.
-    with _Tools(user=None) as tools, captured_logs(databricks_client.__name__) as logs:
+    with _Tools(user={}) as tools, captured_logs(databricks_client.__name__) as logs:
         for name, args in CALLS:
             out = tools.call(name, args)
             assert out == labelled("error", SIGN_IN_MESSAGE), (name, out)
         assert tools.workspace.jobs.calls == [] and tools.client_requests == 0
-    assert logs.messages == []
+    # The warning only: no audit line.
+    assert logs.messages == [f"databricks_caller_unknown tool={name}" for name, _ in CALLS]
 
 
 def test_jobs_tool_logs_job_ref() -> None:
@@ -997,13 +998,23 @@ def test_jobs_tool_logs_job_ref() -> None:
 
 def test_job_tools_credential_failure_is_unavailable() -> None:
     error = ClientAuthenticationError("token request failed: secret-detail")
-    with _Tools(fail_with=error) as tools, capture_logs() as logs:
+    with _Tools(fail_with=error) as tools, capture_logs(databricks_client.__name__) as logs:
         for name, args in CALLS:
             out = tools.call(name, args)
             assert out == labelled("error", CLIENT_UNAVAILABLE_MESSAGE), name
         assert tools.workspace.jobs.calls == [] and tools.client_hosts == [HOST, HOST]
     assert "secret-detail" not in rendered(logs)
     assert "ClientAuthenticationError" in rendered(logs)
+
+
+def test_job_tools_without_a_databricks_token_ask_to_resend() -> None:
+    with _Tools(kept_token=None) as tools, capture_logs(databricks_client.__name__) as logs:
+        for name, args in CALLS:
+            out = tools.call(name, args)
+            assert out == labelled("error", databricks_client.DATABRICKS_SIGN_IN_MESSAGE), name
+        assert tools.client_hosts == [] and tools.workspace.jobs.calls == []
+    assert "databricks_token_missing tool=find_failed_runs" in rendered(logs)
+    assert "databricks_token_missing tool=explain_run" in rendered(logs)
 
 
 def test_job_tools_use_the_run_workspace() -> None:
@@ -1022,7 +1033,7 @@ def test_job_tools_use_the_run_workspace() -> None:
 
 def test_job_tools_return_unavailable_when_the_client_cannot_be_built() -> None:
     with _Tools(fail_with=ValueError("https://h?token=dapi-secret")) as tools:
-        with capture_logs() as logs:
+        with capture_logs(databricks_client.__name__) as logs:
             for name, args in CALLS:
                 out = tools.call(name, args)
                 assert out == labelled("error", CLIENT_UNAVAILABLE_MESSAGE), name
@@ -1032,7 +1043,7 @@ def test_job_tools_return_unavailable_when_the_client_cannot_be_built() -> None:
 
 
 def test_explain_run_tool_reads_as_the_app() -> None:
-    with _Tools(databricks_jobs_timeout_seconds=7) as tools:
+    with _Tools(run_workspace=_timed(7)) as tools:
         jobs = tools.workspace.jobs
         jobs.results["get_run"] = run_of(run_state=state(RunResultState.SUCCESS))
         out = tools.call(EXPLAIN_RUN, {"run": f"{HOST}/jobs/{JOB}/runs/{RUN}"})
@@ -1057,15 +1068,43 @@ def test_find_failed_runs_tool_reads_as_the_app() -> None:
         assert tools.client_requests == 1
 
 
+def test_find_failed_runs_takes_a_job_link() -> None:
+    """A job page link on the chat's workspace reads like its job ID."""
+
+    with _Tools() as tools:
+        jobs = tools.workspace.jobs
+        jobs.results["get"] = Job(job_id=JOB, settings=JobSettings(name="Nightly Load"))
+        jobs.results["list_runs"] = lambda **kw: iter([base_run(3)])
+        out = tools.call(FIND_FAILED_RUNS, {"job": f"{RUN_WORKSPACE.host}/jobs/{JOB}?o=1"})
+        assert out["status"] == "completed" and out["job_id"] == JOB, out
+        assert [r["run_id"] for r in out["failed_runs"]] == [3]
+
+
+def test_find_failed_runs_refuses_a_job_link_from_another_workspace() -> None:
+    with _Tools() as tools:
+        out = tools.call(FIND_FAILED_RUNS, {"job": "https://adb-999.azuredatabricks.net/jobs/42"})
+        assert out == labelled("rejected", BAD_JOB_REF), out
+        assert tools.workspace.jobs.calls == []
+
+
+def test_explain_run_sends_a_job_link_to_find_failed_runs() -> None:
+    """A job link is not a run: explain_run says to list the job's failed runs first."""
+
+    with _Tools() as tools:
+        out = tools.call(EXPLAIN_RUN, {"run": f"{RUN_WORKSPACE.host}/jobs/{JOB}?o=1"})
+        assert out == labelled("rejected", JOB_LINK_GIVEN), out
+        assert tools.client_requests == 0
+
+
 def test_tools_use_the_configured_timeout() -> None:
     def slow(*args, **kwargs):
         time.sleep(0.3)
         return run_of(run_state=state(RunResultState.SUCCESS))
 
-    with _Tools(databricks_jobs_timeout_seconds=0.01) as tools:
+    with _Tools(run_workspace=_timed(0.01)) as tools:
         tools.workspace.jobs.results["get_run"] = slow
         assert tools.call(EXPLAIN_RUN, {"run": str(RUN)}) == labelled("error", UNAVAILABLE)
-    with _Tools(databricks_jobs_timeout_seconds=5) as tools:
+    with _Tools(run_workspace=_timed(5)) as tools:
         tools.workspace.jobs.results["get_run"] = slow
         assert tools.call(EXPLAIN_RUN, {"run": str(RUN)})["status"] == "succeeded"
 
@@ -1128,15 +1167,15 @@ def test_jobs_tools_registered_without_jobs_workspace() -> None:
         },
     )
     assert isinstance(off, Workspace), off
-    saved = rw.get_config, jobs_tools.app_workspace_client
+    saved = rw.get_config, databricks_client.workspace_client
     rw.get_config = lambda: {"configurable": {"databricks_workspace": "claims"}}
     requests: list[str] = []
 
-    async def fake_client(host: str) -> StubWorkspace:
+    async def fake_client(host: str, token: str) -> StubWorkspace:
         requests.append(host)
         return StubWorkspace()
 
-    jobs_tools.app_workspace_client = fake_client
+    databricks_client.workspace_client = fake_client
     set_workspaces((off,))
     try:
         by_name = {t.name: t for t in build_databricks_tools(_settings())}
@@ -1147,7 +1186,7 @@ def test_jobs_tools_registered_without_jobs_workspace() -> None:
         assert requests == []
     finally:
         set_workspaces(())
-        rw.get_config, jobs_tools.app_workspace_client = saved
+        rw.get_config, databricks_client.workspace_client = saved
 
 
 # explain_run across the configured workspaces
@@ -1171,6 +1210,78 @@ def _many(**kw: object) -> _Tools:
     for host in (HOST, PROD_HOST, RPL_HOST):
         tools.on(host).jobs.results["get_run"] = None
     return tools
+
+
+def test_jobs_timeout_per_workspace() -> None:
+    """A run searched for in another workspace gets that workspace's Jobs timeout, not the
+    chat's (the chat's own is tested with ``_timed`` above)."""
+
+    dev = dataclasses.replace(DEV, limits=Limits(jobs_timeout_seconds=7))
+    prod = dataclasses.replace(PROD, limits=Limits(jobs_timeout_seconds=5))
+    built: list[tuple[object, float]] = []  # (WorkspaceClient, timeout_s) of each JobsClient
+
+    class Recording(JobsClient):
+        def __init__(self, workspace_client: object, *, timeout_s: float) -> None:
+            super().__init__(workspace_client, timeout_s=timeout_s)
+            built.append((workspace_client, timeout_s))
+
+    saved = jobs_tools.JobsClient
+    jobs_tools.JobsClient = Recording
+    try:
+        with _many(run_workspace=dev, configured=(dev, prod)) as tools:
+            tools.on(PROD_HOST).jobs.results["get_run"] = SUCCEEDED
+            out = tools.call(EXPLAIN_RUN, {"run": str(RUN)})
+            assert out["status"] == "succeeded" and out["workspace"] == "Prod", out
+            by_host = {HOST: 7, PROD_HOST: 5}
+            expected = sorted((id(tools.on(h)), t) for h, t in by_host.items())
+            assert sorted((id(client), t) for client, t in built) == expected, built
+    finally:
+        jobs_tools.JobsClient = saved
+
+
+def test_explain_run_search_uses_one_credential_for_every_workspace() -> None:
+    with _many() as tools:
+        tools.call(EXPLAIN_RUN, {"run": str(RUN)})
+        assert tools.credential_requests == 1
+        # Each workspace's client carries the caller's token.
+        assert sorted(tools.client_hosts) == sorted([HOST, PROD_HOST, RPL_HOST])
+        assert tools.seen["tokens"] == [tools.credential] * 3
+
+
+def test_explain_run_without_a_databricks_token_searches_nowhere() -> None:
+    with _many(kept_token=None) as tools:
+        out = tools.call(EXPLAIN_RUN, {"run": str(RUN)})
+        assert out == labelled(
+            "error", databricks_client.DATABRICKS_SIGN_IN_MESSAGE, DEV.label
+        ), out
+        assert tools.client_hosts == []
+
+
+
+def test_explain_run_default_follows_routing() -> None:
+    """A routed run's ``current`` workspace is the routed one: a bare run ID is looked up
+    there first, and found there it isn't reported as found elsewhere."""
+
+    import v1.core.tools.databricks.routing as routing
+    import v1.core.tools.databricks.run_workspace as rw
+
+    config = {"metadata": {"run_id": "r-explain"}, "configurable": {"databricks_workspace": "dev"}}
+    saved = rw.get_config, routing.get_config, dw.workspaces
+    rw.get_config = routing.get_config = lambda: config
+    dw.workspaces = lambda: ALL
+    routing.set_routing("r-explain", routing.Routing(workspace=RPL, routed_from=DEV, catalog="rpl_cat"))
+    try:
+        with _many() as tools:
+            jobs_tools.run_workspace = rw.run_workspace  # restored by _Tools on exit
+            tools.on(RPL_HOST).jobs.results["get_run"] = SUCCEEDED
+            out = tools.call(EXPLAIN_RUN, {"run": str(RUN)})
+            assert tools.client_hosts == [RPL_HOST], tools.client_hosts
+        assert out["status"] == "succeeded" and out["workspace"] == RPL.label, out
+        # Found in the run's current workspace, so not reported as found elsewhere.
+        assert "job_workspace" not in out and "workspace_note" not in out, out
+    finally:
+        routing.set_routing("r-explain", None)
+        rw.get_config, routing.get_config, dw.workspaces = saved
 
 
 def stub_names(calls) -> list[str]:

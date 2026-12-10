@@ -4,14 +4,14 @@ A notebook started with `dbutils.notebook.run` runs as its own one-time WORKFLOW
 parent's trace only shows the call, not the child's error. Nothing links the two runs, so the
 child is matched by time window (inside the parent task's run) and notebook path. When that
 match isn't exactly one failed run, this says so rather than guessing. The runs are listed with
-the app's client, so only runs the app can view are ever candidates.
+the same client as the lookup, so only runs the caller can view are ever candidates.
 """
 
 import logging
 
 from databricks.sdk.service.jobs import BaseRun, RunTask
 
-from v1.core.tools.databricks.jobs.client import JobsClient, failure_fields
+from v1.core.tools.databricks.client import JobsClient, failure_fields
 from v1.core.tools.databricks.jobs.reports import (
     OUTPUT_EXPIRED,
     OUTPUT_UNREADABLE,
@@ -74,7 +74,7 @@ async def _read_child(
     runs = await client.list_workflow_runs(
         task.start_time, task.end_time or now_ms, limit=MAX_CHILD_RUNS_SCANNED
     )
-    # The app's client lists only runs the app can view, so a hidden run neither hides the
+    # The client lists only runs the caller can view, so a hidden run neither hides the
     # child run nor shows up as "several matched".
     matches = [r for r in runs if is_failed(r.state) and _matching_tasks(r, path)]
     if len(matches) > 1:

@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -267,6 +269,161 @@ def test_no_line_joins_another_and_no_word_changes() -> None:
 def test_a_one_line_result_is_left_as_it_is() -> None:
     line = "[adf-agent] Run 'r1' was not found in factory 'adf-fin'."
     assert as_markdown(line) == line
+
+
+# --- a run listing ------------------------------------------------------------------
+
+CHILD = "4e000000-0000-4000-8000-000000000001"
+PARENT = "62000000-0000-4000-8000-0123456789ab"
+
+
+def _listed(
+    *runs: tuple[str, str, str, int, int, bool], pipeline: str = "", status: str = ""
+) -> str:
+    """list_pipeline_runs' text for ``runs`` (id, pipeline, status, minute, ms,
+    started by its parent), from the tool's own renderer."""
+
+    from v1.core.tools.adf import tools
+
+    def run(
+        run_id: str, name: str, state: str, minute: int, ms: int, child: bool
+    ) -> SimpleNamespace:
+        invoked = (
+            SimpleNamespace(
+                name="Exec",
+                pipeline_name="pl_parent",
+                invoked_by_type="PipelineActivity",
+                pipeline_run_id=PARENT,
+            )
+            if child
+            else SimpleNamespace(
+                name="Manual", pipeline_name=None, invoked_by_type="Manual", pipeline_run_id=None
+            )
+        )
+        start = datetime(2026, 3, 2, 14, minute, tzinfo=UTC)
+        return SimpleNamespace(
+            run_id=run_id,
+            pipeline_name=name,
+            status=state,
+            run_start=start,
+            duration_in_ms=ms,
+            invoked_by=invoked,
+        )
+
+    rows = [run(*row) for row in runs]
+    return tools._render_runs(rows, "adf-fin", pipeline, True, "sub", "rg", "adf-fin", status)
+
+
+def _run(run_id: str) -> str:
+    """A Run ID cell: the ID, then its run's link as the tool wrote it."""
+
+    return (
+        f"{run_id} [open run](<https://adf.azure.com/en/monitoring/pipelineruns/{run_id}"
+        "?factory=/subscriptions/sub/resourceGroups/rg/providers/Microsoft.DataFactory/factories/adf-fin>)"
+    )
+
+
+def test_a_run_listing_is_a_table_without_the_column_its_header_states() -> None:
+    """A page of failed runs as bullets of seven cells were a wall of text.
+    'Failed' is in the header ('2 Failed run(s)'), so the rows don't repeat it."""
+
+    text = _listed(
+        (CHILD, "pl_child", "Failed", 50, 7327, True),
+        (PARENT, "pl_parent", "Failed", 49, 20487, False),
+        status="Failed",
+    )
+    lines = as_markdown(text).split("\n")
+    assert lines[:6] == [
+        "[adf-agent] 2 Failed run(s) (newest first) in factory 'adf-fin'",
+        "",
+        "| Pipeline | Run ID | Started | Duration | Triggered by |",
+        "| --- | --- | --- | --- | --- |",
+        # The run's own ID comes before the parentRunId, its link right after it.
+        (
+            f"| pl_child | {_run(CHILD)} | 2026-03-02 14:50:00 UTC | 7327 ms | "
+            f"pl_parent (PipelineActivity) parentRunId={PARENT} |"
+        ),
+        f"| pl_parent | {_run(PARENT)} | 2026-03-02 14:49:00 UTC | 20487 ms | Manual (Manual) |",
+    ]
+    # The Monitor line and its caveat stay lines of their own below the table.
+    assert lines[6] == ""
+    assert lines[7].startswith("- **in ADF Studio:** [open Monitor](<https://adf.azure.com/")
+    assert lines[8].startswith("- (ADF Studio's Monitor tab opens on the last 24 hours")
+    markdown = "\n".join(lines)
+    lines_stay_apart(markdown)
+    assert as_markdown(markdown) == markdown, "laying it out twice changes it"
+
+
+def test_a_wider_run_listing_folds_the_duration_into_the_start() -> None:
+    """Statuses and pipelines both vary: six columns, one more than the chat fits."""
+
+    lines = as_markdown(
+        _listed(
+            (CHILD, "pl_child", "Failed", 50, 7327, True),
+            (PARENT, "pl_parent", "Succeeded", 49, 20487, False),
+        )
+    ).split("\n")
+    assert lines[2] == "| Pipeline | Run ID | Status | Started (duration) | Triggered by |"
+    assert lines[5] == (
+        f"| pl_parent | {_run(PARENT)} | Succeeded | 2026-03-02 14:49:00 UTC (20487 ms) | "
+        "Manual (Manual) |"
+    )
+    # One pipeline's runs, named in the header: no Pipeline column.
+    lines = as_markdown(
+        _listed(
+            (CHILD, "pl_a", "Failed", 50, 7327, False),
+            (PARENT, "pl_a", "Succeeded", 49, 20487, False),
+            pipeline="pl_a",
+        )
+    ).split("\n")
+    assert lines[2] == "| Run ID | Status | Started | Duration | Triggered by |"
+
+
+def test_run_rows_this_layout_cannot_read_stay_bullets() -> None:
+    """One unreadable row would leave the rest of the table half-built: all stay rows."""
+
+    text = _listed(
+        (CHILD, "pl_child", "Failed", 50, 7327, True),
+        (PARENT, "pl_parent", "Failed", 49, 20487, False),
+    )
+    lines = text.split("\n")
+    for changed in (
+        lines[2].replace(" ms |", " s |"),  # a duration written another way
+        lines[2] + "\n    differs on: trigger",  # a line under a row
+    ):
+        markdown = as_markdown("\n".join([*lines[:2], changed, *lines[3:]]))
+        assert "| --- |" not in markdown, changed
+        assert f"- runId={CHILD} | pl_child | Failed |" in markdown
+
+
+def test_the_copy_check_and_the_link_check_still_read_a_run_table() -> None:
+    """A run ID, its link and its start stay on one row, so a slip the subagent
+    makes copying the table is put back, and its links are all held."""
+
+    from langchain.agents.middleware import ModelResponse
+
+    from v1.core.middlewares.azure_links import links_checked
+    from v1.core.middlewares.copy_check import copy_checked
+
+    text = _listed(
+        (CHILD, "pl_child", "Failed", 50, 7327, True),
+        (PARENT, "pl_parent", "Failed", 49, 20487, False),
+        status="Failed",
+    )
+    seen = _seen(
+        _FakeModelRequest(messages=_turn(("c1", "list_pipeline_runs", text))),
+        ToolMarkdownMiddleware(["list_pipeline_runs"]),
+    )
+    table = seen.messages[-1].content
+    slipped = table.replace(f"| {CHILD} [open run]", f"| {CHILD[:-1]}9 [open run]").replace(
+        "2026-03-02 14:49:00", "2026-03-03 14:49:00"
+    )
+    assert slipped != table
+    response = ModelResponse(result=[AIMessage(content=slipped)])
+    fixed = copy_checked(seen, response, {"c1"}, "test").result[0].content
+    assert fixed == table
+    checked = links_checked(seen, ModelResponse(result=[AIMessage(content=table)]), False, "test")
+    assert checked.result[0].content == table
 
 
 # --- the middleware ---------------------------------------------------------------

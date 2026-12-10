@@ -1,12 +1,13 @@
-"""The job run tools: list a job's failed runs, and explain one run. Both run as the app.
+"""The job run tools: list a job's failed runs, and explain one run.
 
-Each lookup builds a `JobsClient` on a `WorkspaceClient` acting as the app (its managed
-identity), so Databricks applies the app's job permissions, and writes one audit line naming
-the caller per workspace it queries. ``find_failed_runs`` reads only the chat's workspace;
-``explain_run`` finds the run's workspace among the configured, jobs-enabled ones
-(:func:`v1.core.tools.databricks.jobs.locate.run_targets`).
-A run or job the app can't view comes back exactly like a missing one, and both get the same
-not-found answer, so the answer never reveals that a hidden run exists.
+Each lookup builds a `JobsClient` on the tool call's `WorkspaceClient` (the caller, see
+``v1.core.tools.databricks.client``), so Databricks applies that identity's job
+permissions, and writes one audit line naming the caller per workspace it queries.
+``find_failed_runs`` reads only the chat's workspace; ``explain_run`` finds the run's
+workspace among the configured, jobs-enabled ones
+(:func:`v1.core.tools.databricks.jobs.locate.run_targets`). A run or job that identity
+can't view comes back exactly like a missing one, and both get the same not-found answer,
+so the answer never reveals that a hidden run exists.
 Every answer given once the chat's workspace is known names the workspace it came from
 (``workspace``: a label), or, after searching several, ``workspaces_searched`` (and
 ``workspaces_unreachable``: those that couldn't be searched).
@@ -28,10 +29,10 @@ from v1.core.config import Settings
 from v1.core.tools.databricks.workspace_mapping import Workspace, WorkspaceUnavailable, workspaces
 from v1.core.tools.databricks.status import emit_status
 from v1.core.tools.databricks.jobs.children import find_child_failure
-from v1.core.tools.databricks.jobs.client import JobsClient, failure_fields, is_access_refused
+from v1.core.tools.databricks.client import JobsClient, failure_fields, is_access_refused
 from v1.core.tools.databricks.jobs.details import run_details_block
 from v1.core.tools.databricks.jobs.locate import JOBS_DISABLED_MESSAGE, run_targets
-from v1.core.tools.databricks.jobs.refs import hostname, parse_job_id, parse_run_ref
+from v1.core.tools.databricks.jobs.refs import hostname, is_job_link, parse_job_id, parse_run_ref
 from v1.core.tools.databricks.jobs.reports import (
     MAX_FAILED_TASKS,
     OUTPUT_EXPIRED,
@@ -50,17 +51,10 @@ from v1.core.tools.databricks.jobs.reports import (
 from v1.core.tools.databricks.jobs.traces import head, strip_ansi, trace_tail, trim_error
 from v1.core.tools.databricks.labels import with_workspace
 from v1.core.tools.databricks.run_workspace import run_workspace, workspace_unavailable_payload
-from v1.core.tools.databricks.client import (
-    DatabricksAccessError,
-    access_error_payload,
-    app_workspace_client,
-    audit_log,
-    client_error_payload,
-    run_caller,
-)
+from v1.core.tools.databricks.client import Databricks, DatabricksCaller, DatabricksUnavailable
 
-# ``app_workspace_client``, ``run_caller``, ``run_workspace`` and ``workspaces`` are looked
-# up on this module at call time so tests can replace them.
+# ``run_workspace`` and ``workspaces`` are looked up on this module at call time so tests
+# can replace them.
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +77,11 @@ ADF_DEFAULT_WINDOW_DAYS = 60
 ADF_HINT = (
     "If this run was started by an Azure Data Factory pipeline, ask about the pipeline instead."
 )
-RUN_NOT_FOUND = f"Run not found, or this assistant doesn't have access to it. {ADF_HINT}"
-JOB_NOT_FOUND = "Job not found, or this assistant doesn't have access to it."
+RUN_NOT_FOUND = f"Run not found, or the Databricks access used here can't see it. {ADF_HINT}"
+JOB_NOT_FOUND = "Job not found, or the Databricks access used here can't see it."
 ADF_RUNS_NOT_FOUND = (
     "No run that Azure Data Factory started under that name was found in that time window, "
-    "or this assistant doesn't have access to it."
+    "or the Databricks access used here can't see it."
 )
 BAD_WINDOW = (
     "Give started_after and started_before as ISO 8601 times (e.g. 2026-03-02T14:00:00Z), "
@@ -96,10 +90,13 @@ BAD_WINDOW = (
 BAD_RUN_REF = "Give a run link from this workspace, or the numeric run ID."
 # The chat's explain_run searches all the user's workspaces, so no "from this workspace".
 CHAT_BAD_RUN_REF = "Give a run link or the numeric run ID."
-UNAVAILABLE = "Couldn't read job runs right now. Try again later."
-ACCESS_REFUSED = (
-    "Databricks refused this assistant access to the workspace. Ask its admin to add the app."
+BAD_JOB_REF = "Give the job's numeric ID, its exact name, or a job link from this workspace."
+JOB_LINK_GIVEN = (
+    "That is a job link, not a run. Call find_failed_runs with it, then explain_run with the "
+    "most recent failed run's ID."
 )
+UNAVAILABLE = "Couldn't read job runs right now. Try again later."
+ACCESS_REFUSED = "Databricks refused access to the workspace. A Databricks admin can grant it."
 AMBIGUOUS = "Several jobs match. Ask the user which one."
 AMBIGUOUS_MESSAGE = (
     "Run {run_id} exists in more than one workspace: {labels}. Ask the user which workspace "
@@ -119,9 +116,9 @@ READING_RUNS = "Reading job runs…"
 READING_OUTPUT = "Reading run output…"
 
 FIND_DESCRIPTION = (
-    f"List the last {MAX_FAILED_RUNS} failed runs of a Databricks job, given its numeric job ID "
-    "or its exact name. Returns run IDs to pass to explain_run. If several jobs share the name, "
-    "ask the user which one they mean. "
+    f"List the last {MAX_FAILED_RUNS} failed runs of a Databricks job, given its numeric job ID, "
+    "its exact name, or a job link (.../jobs/<job ID>) from this workspace. Returns run IDs to "
+    "pass to explain_run. If several jobs share the name, ask the user which one they mean. "
     "A run that an Azure Data Factory pipeline's Databricks activity started belongs to no job "
     "you can name: Data Factory names it ADF_<factory>_<pipeline>_<activity>_<id>. For one, "
     "pass job as ADF_<factory>_<pipeline>_<activity>, the names exactly as given, and "
@@ -130,7 +127,8 @@ FIND_DESCRIPTION = (
 )
 EXPLAIN_DESCRIPTION = (
     "Explain one Databricks job run, given a run link or the numeric run ID from any of the "
-    "user's Databricks workspaces; the tool finds the run's workspace. Optional workspace: the "
+    "user's Databricks workspaces; the tool finds the run's workspace. For a job link "
+    "(.../jobs/<job ID>, no run), call find_failed_runs first. Optional workspace: the "
     'workspace name (label or alias) the user gave, typically after an "ambiguous" answer; '
     "only that workspace is searched. "
     "For a failed run, returns each failed task's error and the end of its trace, including the "
@@ -355,16 +353,19 @@ async def find_failed_runs(
     started_after: str | None = None,
     started_before: str | None = None,
     *,
+    workspace_host: str | None = None,
     now: int | None = None,
 ) -> str:
-    """The job's last MAX_FAILED_RUNS failed runs, given its ID or exact name; for a name
-    starting ADF_, the failed runs Data Factory started under it in the window."""
+    """The job's last MAX_FAILED_RUNS failed runs, given its ID, exact name, or a job link
+    on ``workspace_host``; for a name starting ADF_, the failed runs Data Factory started
+    under it in the window."""
     try:
         if job.strip()[: len(ADF_RUN_PREFIX)].upper() == ADF_RUN_PREFIX:
             return await _find_adf_runs(client, job.strip(), started_after, started_before, now)
-        return await _find_failed_runs(client, job)
+        return await _find_failed_runs(client, job, workspace_host)
     except Exception as exc:  # noqa: BLE001 - a lookup never fails the tool
-        logger.warning("jobs_api_failed job_id=%s %s", parse_job_id(job), failure_fields(exc))
+        job_id = parse_job_id(job, workspace_host)
+        logger.warning("jobs_api_failed job_id=%s %s", job_id, failure_fields(exc))
         return _failed(exc)
 
 
@@ -412,7 +413,7 @@ async def _find_adf_runs(
     if window is None:
         return _message("rejected", BAD_WINDOW)
     start, end = window
-    runs = await client.list_runs_started_between(start, end, limit=MAX_ADF_RUNS_SCANNED)
+    runs = await client.list_submit_runs(start, end, limit=MAX_ADF_RUNS_SCANNED)
     matched = sorted(
         (r for r in runs if _started_by(r, prefix)), key=lambda r: r.start_time or 0, reverse=True
     )
@@ -435,8 +436,10 @@ async def _find_adf_runs(
     )
 
 
-async def _find_failed_runs(client: JobsClient, job: str) -> str:
-    job_id = parse_job_id(job)
+async def _find_failed_runs(client: JobsClient, job: str, workspace_host: str | None) -> str:
+    job_id = parse_job_id(job, workspace_host)
+    if job_id is None and is_job_link(job):
+        return _message("rejected", BAD_JOB_REF)
     if job_id is not None:
         # A job the app can't view reads as missing: the client gets nothing back.
         name = await client.job_name(job_id)
@@ -503,17 +506,16 @@ def _workspace_fields(found_in: Workspace, current: Workspace) -> dict:
 
 
 def build_jobs_tools(settings: Settings) -> list[BaseTool]:
-    """``[find_failed_runs, explain_run]``, each reading as the app."""
-
-    timeout_s = settings.databricks_jobs_timeout_seconds
+    """``[find_failed_runs, explain_run]``, each reading as the signed-in user (or the app
+    in app mode)."""
 
     async def call(
         tool_name: str,
         status: str,
-        read: Callable[[JobsClient], Awaitable[str]],
+        read: Callable[[JobsClient, Workspace], Awaitable[str]],
         detail: str,
     ) -> str:
-        """``read`` with the app's client on the chat's workspace, or the payload the tool
+        """``read`` with a client on the chat's workspace, or the payload the tool
         returns instead: no workspace, job lookup off there, no caller, or no client. With a
         client, writes the call's audit line (``detail``). Every answer but "no workspace"
         names the chat's workspace."""
@@ -529,7 +531,7 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
         workspace: Workspace,
         tool_name: str,
         status: str,
-        read: Callable[[JobsClient], Awaitable[str]],
+        read: Callable[[JobsClient, Workspace], Awaitable[str]],
         detail: str,
     ) -> str:
         """``call`` once the chat's workspace is known, without its label."""
@@ -537,38 +539,32 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
             logger.info("databricks_jobs_disabled tool=%s", tool_name)
             return _message("rejected", JOBS_DISABLED_MESSAGE.format(label=workspace.label))
         try:
-            caller = run_caller()
-        except DatabricksAccessError:
-            logger.warning("databricks_caller_unknown tool=%s", tool_name)
-            return access_error_payload()
-        try:
-            workspace_client = await app_workspace_client(workspace.host)
-        except Exception as exc:  # noqa: BLE001 - the credential, or the SDK's config resolution
-            # Class only: the message can carry the host URL, request or credential detail.
-            logger.warning(
-                "databricks_client_unavailable tool=%s error=%s", tool_name, type(exc).__name__
-            )
-            return client_error_payload()
-        audit_log(caller, workspace=workspace.alias, action=tool_name, detail=detail)
+            db = await Databricks.connect(workspace, tool=tool_name)
+        except DatabricksUnavailable as exc:
+            return exc.payload
+        db.audit(tool_name, detail)
         emit_status(status)
-        return await read(JobsClient(workspace_client, timeout_s=timeout_s))
+        client = JobsClient(db.client, timeout_s=workspace.limits.jobs_timeout_seconds)
+        return await read(client, workspace)
 
-    async def open_client(workspace: Workspace, caller: Any, run: str) -> JobsClient:
-        """The app's client on ``workspace``, with the audit line for querying it. Raises
-        when the client can't be built (no audit line then)."""
-        workspace_client = await app_workspace_client(workspace.host)
-        audit_log(caller, workspace=workspace.alias, action=EXPLAIN_RUN, detail=f"run={run}")
-        return JobsClient(workspace_client, timeout_s=timeout_s)
+    async def open_client(workspace: Workspace, caller: DatabricksCaller, run: str) -> JobsClient:
+        """A client on ``workspace``, with the audit line for querying it. Raises
+        ``DatabricksUnavailable`` when the client can't be built (no audit line then)."""
+        db = await caller.connect(workspace)
+        db.audit(EXPLAIN_RUN, f"run={run}")
+        return JobsClient(db.client, timeout_s=workspace.limits.jobs_timeout_seconds)
 
     async def search(
-        workspace: Workspace, caller: Any, run: str, run_id: int
+        workspace: Workspace, caller: DatabricksCaller, run: str, run_id: int
     ) -> tuple[Workspace, JobsClient, Run | None] | Exception:
         """``get_run`` on one fan-out workspace; on any error, the error (skipped, class
-        logged)."""
+        logged). A client that couldn't be built is reported as what stopped it."""
         try:
             client = await open_client(workspace, caller, run)
             return workspace, client, await client.get_run(run_id)
         except Exception as exc:  # noqa: BLE001 - one workspace mustn't fail the search
+            if isinstance(exc, DatabricksUnavailable) and isinstance(exc.__cause__, Exception):
+                exc = exc.__cause__
             logger.warning(
                 "databricks_run_search_skipped workspace=%s error=%s",
                 workspace.alias,
@@ -597,6 +593,8 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
         except WorkspaceUnavailable:
             logger.warning("databricks_workspace_unavailable tool=%s", EXPLAIN_RUN)
             return workspace_unavailable_payload()
+        if is_job_link(run):
+            return with_workspace(_message("rejected", JOB_LINK_GIVEN), current.label)
         # Every gate runs before any client is built. A refusal is labelled with the
         # workspace it names, else with the chat's.
         targets = run_targets(run, named, current, workspaces())
@@ -608,25 +606,20 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
         run_id = parse_run_ref(run, (targets.first or current).host)
         if run_id is None:
             return with_workspace(_message("rejected", CHAT_BAD_RUN_REF), current.label)
+        # One credential for every workspace searched: the caller's token is the same in
+        # each, so a missing one is reported once, not as "not found" everywhere.
         try:
-            caller = run_caller()
-        except DatabricksAccessError:
-            logger.warning("databricks_caller_unknown tool=%s", EXPLAIN_RUN)
-            return with_workspace(access_error_payload(), current.label)
+            caller = await DatabricksCaller.resolve(EXPLAIN_RUN)
+        except DatabricksUnavailable as exc:
+            return with_workspace(exc.payload, current.label)
         emit_status(READING_OUTPUT)
 
         first = targets.first
         if first is not None:
             try:
                 client = await open_client(first, caller, run)
-            except Exception as exc:  # noqa: BLE001 - the credential, or the SDK's config
-                # Class only: the message can carry the host URL, request or credential detail.
-                logger.warning(
-                    "databricks_client_unavailable tool=%s error=%s",
-                    EXPLAIN_RUN,
-                    type(exc).__name__,
-                )
-                return with_workspace(client_error_payload(), first.label)
+            except DatabricksUnavailable as exc:
+                return with_workspace(exc.payload, first.label)
             try:
                 found = await client.get_run(run_id)
             except Exception as exc:  # noqa: BLE001 - a lookup never fails the tool
@@ -636,7 +629,9 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
             if _is_run(found) or not targets.others:
                 return await explain_from(client, first, current, run_id, found)
 
-        results = await asyncio.gather(*(search(ws, caller, run, run_id) for ws in targets.others))
+        results = await asyncio.gather(
+            *(search(ws, caller, run, run_id) for ws in targets.others)
+        )
         hits = [r for r in results if not isinstance(r, Exception) and _is_run(r[2])]
         if len(hits) == 1:
             [(found_in, client, found)] = hits
@@ -677,7 +672,9 @@ def build_jobs_tools(settings: Settings) -> list[BaseTool]:
         return await call(
             FIND_FAILED_RUNS,
             READING_RUNS,
-            lambda c: find_failed_runs(c, job, started_after, started_before),
+            lambda c, w: find_failed_runs(
+                c, job, started_after, started_before, workspace_host=w.host
+            ),
             f"job={job}",
         )
 

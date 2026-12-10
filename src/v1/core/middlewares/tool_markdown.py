@@ -23,10 +23,21 @@ the tools it is given out as markdown, line for line:
 - a wider header, or one whose rows don't all match it, is a bold paragraph
   above its rows, each row one bullet with its cells in order; a heading that
   ends in ':' over rows at its own indentation (GROUP A, GROUP B) is a plain
-  paragraph.
+  paragraph;
+- a run listing's rows ('- runId=… | pl_x | Failed | start=… | 3444 ms |
+  triggeredBy=… | [open run](…)') have no header of their own and seven cells,
+  too wide as they stand, and as bullets a page of failed runs read as a wall of
+  text. They are a table of their values under named columns: Pipeline, Run
+  ID (the ID, then its run's link as the tool wrote it), Status, Started,
+  Duration and Triggered by. The run's own ID stays the first on its row and
+  its link right after it, ahead of any parentRunId, as the ADF prompt reads a
+  row. A column the listing's header already states for every row ('12 Failed
+  run(s)', "for 'pl_x'") is left out; if six columns remain, the duration joins
+  the start time. Only these rows change words: the 'runId=' style keys become
+  column names.
 
-Either way a row stays one line with its cells in order, so the copy check that
-puts back a slipped run ID or run date by line still finds them.
+Either way a row stays one line, so the copy check that puts back a slipped run
+ID or run date by line still finds them.
 
 It is **view-only**, like AdfResultKeepMiddleware: it calls
 ``handler(request.override(...))`` with patched copies, so the results in state,
@@ -67,6 +78,17 @@ _TABLE_COLUMNS = (3, 5)
 # backslash goes before the '#', '>' or marker, after a number's digits.
 _BLOCK_START = re.compile(r"(?:#|>|[*+-](?:\s|$))")
 _NUMBERED = re.compile(r"(\d{1,9})([.)](?:\s|$))")
+# A row of a run listing (list_pipeline_runs, adf tools._render_runs), its
+# '- ' marker taken off.
+_RUN_ROW = re.compile(
+    r"runId=(?P<run>[^\s|]+) \| (?P<pipeline>[^|]+?) \| (?P<status>[A-Za-z]+) \| "
+    r"start=(?P<start>[^|]+?) \| (?P<duration>\d+ ms) \| triggeredBy=(?P<by>[^|]+?) \| "
+    r"(?P<link>\[open run\]\(<[^<>\s]+>\))"
+)
+# A run listing's header names what every row shares: the status asked for
+# ('12 Failed run(s)') and the pipeline ("… for 'pl_x'").
+_SAID_STATUS = " {} run(s)"
+_SAID_PIPELINE = " for '{}'"
 
 
 def _indent(line: str) -> int:
@@ -127,6 +149,79 @@ def _table(lines: list[str], index: int) -> tuple[list[str], int] | None:
     return table + [_table_row(row) for row in rows], end
 
 
+def _run_row(line: str) -> re.Match[str] | None:
+    """``line`` read as a run listing's row, or ``None``."""
+
+    body = line.strip()
+    marked = _MARKER.match(body)
+    return _RUN_ROW.fullmatch(body[marked.end() :]) if marked else None
+
+
+def _starts_run_row(line: str) -> bool:
+    """Whether ``line`` is written as a run listing's row, whole or not."""
+
+    body = line.strip()
+    marked = _MARKER.match(body)
+    return bool(marked) and body[marked.end() :].startswith("runId=")
+
+
+def _run_table(lines: list[str], index: int) -> tuple[list[str], int] | None:
+    """The run listing rows from ``lines[index]`` on as a markdown table, with the
+    index of the first line after them; ``None`` when they make none.
+
+    The rows are the marked lines at its indentation, every one a whole run row,
+    none with a line nested under it. ``lines[0]``, the listing's header, says
+    which columns every row shares.
+    """
+
+    indent = _indent(lines[index])
+    rows: list[re.Match[str]] = []
+    end = index
+    while end < len(lines) and lines[end].strip() and _indent(lines[end]) == indent:
+        row = _run_row(lines[end])
+        if row is None:
+            break
+        rows.append(row)
+        end += 1
+    after = lines[end] if end < len(lines) else ""
+    if after.strip() and (
+        _indent(after) > indent or (_indent(after) == indent and _starts_run_row(after))
+    ):
+        # A row with more under it, or one this layout cannot read: all stay bullets.
+        return None
+    header = lines[0]
+    said = {"status": _SAID_STATUS, "pipeline": _SAID_PIPELINE}
+    columns = [
+        (name, group)
+        for name, group in (
+            ("Pipeline", "pipeline"),
+            ("Run ID", "run+link"),
+            ("Status", "status"),
+            ("Started", "start"),
+            ("Duration", "duration"),
+            ("Triggered by", "by"),
+        )
+        if group not in said or not all(said[group].format(row[group]) in header for row in rows)
+    ]
+    if len(columns) > _TABLE_COLUMNS[1]:
+        columns = [
+            ("Started (duration)", "start+duration") if group == "start" else (name, group)
+            for name, group in columns
+            if group != "duration"
+        ]
+
+    def cell(row: re.Match[str], group: str) -> str:
+        if group == "run+link":
+            return f"{row['run']} {row['link']}"
+        if group == "start+duration":
+            return f"{row['start']} ({row['duration']})"
+        return row[group]
+
+    table = [_table_row([name for name, _ in columns]), _table_row(["---"] * len(columns))]
+    table += [_table_row([cell(row, group) for _, group in columns]) for row in rows]
+    return table, end
+
+
 def _escaped(text: str) -> str:
     """``text`` with a leading '#', '>', '*' or '1.' kept as text."""
 
@@ -148,7 +243,8 @@ def as_markdown(text: str) -> str:
     """``text``, a tool's plain-text block, laid out as markdown line for line.
 
     Every line keeps its words in its order; only markers, indentation, blank
-    lines, table pipes and the bold around a label or column header change.
+    lines, table pipes and the bold around a label or column header change, but
+    for a run listing's rows, whose values go under named columns.
     """
 
     lines = [line.rstrip() for line in text.split("\n")]
@@ -204,6 +300,14 @@ def as_markdown(text: str) -> str:
             if body.endswith(":") and not _is_row(body):
                 paragraph(_escaped(body))
                 continue
+        if (
+            _run_row(line)
+            and not (_indent(lines[index - 1]) == indent and _starts_run_row(lines[index - 1]))
+            and (table := _run_table(lines, index)) is not None
+        ):
+            rows, resume = table
+            paragraph(*rows)
+            continue
         if marked:
             body = body[marked.end() :]
         while levels and indent < levels[-1]:

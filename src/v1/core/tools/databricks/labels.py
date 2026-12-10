@@ -9,6 +9,9 @@ WORKSPACE_KEY = "workspace"
 def with_workspace(payload: str, label: str) -> str:
     """``payload`` with ``"workspace": label`` added (right after ``status``, if any).
 
+    A routed run is announced once, in the databricks-agent's system note
+    (:data:`v1.core.subagents.databricks.middleware.ROUTED_NOTE`), not in each answer.
+
     An answer that already names a workspace keeps it; a payload that isn't a JSON object
     comes back unchanged.
     """

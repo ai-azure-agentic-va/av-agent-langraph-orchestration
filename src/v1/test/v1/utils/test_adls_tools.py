@@ -78,7 +78,6 @@ class _FakeContainer:
         self._files = files
         self._failing = failing_prefixes
         self.list_calls = 0
-        self.existence_checks = 0
         self.prefixes: list[str] = []
         self.opened: list[tuple[str, str]] = []
 
@@ -96,10 +95,8 @@ class _FakeContainer:
         self,
         name_starts_with: str = "",
         include: list[str] | None = None,
-        results_per_page: int | None = None,
     ):
         self.list_calls += 1
-        self.existence_checks += results_per_page == 1
         self.prefixes.append(name_starts_with)
 
         async def _gen():
@@ -214,7 +211,7 @@ def test_status_follows_the_landing_folder() -> None:
         {
             "name": "previous_day_file_is_not_counted",
             "files": {f"{FEED}/archive/x/DAILY_PAYMENTS_20261011.csv": DAY_BEFORE},
-            "expected": f"File not found for this date — no file under inbound, error or archive was last modified on {US_DAY}",
+            "expected": f"File not found for this date — no file under inbound, error, archive or any other folder was last modified on {US_DAY}",
         },
         {
             "name": "existing_empty_feed_is_not_found",
@@ -986,7 +983,7 @@ def test_file_filter_matches_object_ids_by_contains() -> None:
             "expected": [
                 (
                     "status       : File not found for this date — no file matching 'zz9999' under "
-                    f"inbound, error or archive was last modified on {US_DAY}"
+                    f"inbound, error, archive or any other folder was last modified on {US_DAY}"
                 )
             ],
             "absent": ["Incorrect path", "  file         :"],
@@ -1226,10 +1223,10 @@ def test_signature_files_are_ignored_by_default() -> None:
     assert "data.sig" not in out, out
 
 
-def test_existence_is_checked_only_when_the_folders_list_nothing() -> None:
+def test_an_empty_listing_means_an_incorrect_path() -> None:
     not_found = (
-        "File not found for this date — no file under inbound, error or archive was last "
-        f"modified on {US_DAY}"
+        "File not found for this date — no file under inbound, error, archive or any other "
+        f"folder was last modified on {US_DAY}"
     )
     test_cases = [
         {
@@ -1237,14 +1234,12 @@ def test_existence_is_checked_only_when_the_folders_list_nothing() -> None:
             "files": {f"{FEED}/archive/x/OLD.csv": DAY_BEFORE},
             "failing": (),
             "status": not_found,
-            "checks": 0,
         },
         {
             "name": "feed_with_empty_landing_folders_exists",
             "files": {f"{FEED}/readme.txt": DAY_BEFORE},
             "failing": (),
             "status": not_found,
-            "checks": 1,
         },
         {
             "name": "nothing_under_the_path",
@@ -1254,24 +1249,42 @@ def test_existence_is_checked_only_when_the_folders_list_nothing() -> None:
                 f"Incorrect path — nothing exists under '{FEED}/'. The landing path given is "
                 "wrong, not the file missing; ask the user to check the path."
             ),
-            "checks": 1,
         },
         {
             "name": "unreadable_path_is_not_an_incorrect_path",
             "files": {},
             "failing": (f"{FEED}/",),
             "status": "Partial result — no file found in the folders that could be read",
-            "checks": 1,
         },
     ]
     for test_data in test_cases:
         container = _FakeContainer(test_data["files"], test_data["failing"])
         lines = _check(container).splitlines()
         assert f"  status       : {test_data['status']}" in lines, (test_data["name"], lines)
-        assert container.existence_checks == test_data["checks"], (
-            test_data["name"],
-            container.existence_checks,
-        )
+
+
+def test_other_folders_are_searched_only_when_the_landing_folders_have_nothing() -> None:
+    newest = f"{FEED}/manual/2026-10-12/DAILY_PAYMENTS_20261012_v2.csv"
+    files = {
+        f"{FEED}/archive/2026-10-11/OLD.csv": DAY_BEFORE,
+        f"{FEED}/DAILY_PAYMENTS_20261012.csv": ON_DAY,
+        newest: ON_DAY + timedelta(minutes=5),
+    }
+    container = _FakeContainer(files)
+    lines = _check(container).splitlines()
+    assert "  status       : File is processed" in lines, lines
+    assert f"  file         : {newest}" in lines, lines
+    assert "  other folders: 2 file(s)" in lines, lines
+    # The wider search never reads inbound, error or archive a second time.
+    wider = container.prefixes[container.prefixes.index(f"{FEED}/") :]
+    landing = tuple(f"{FEED}/{folder}" for folder in ("archive", "error", "inbound"))
+    assert not any(prefix.startswith(landing) for prefix in wider), wider
+
+    container = _FakeContainer({**files, f"{FEED}/inbound/DAILY_PAYMENTS_20261012.csv": ON_DAY})
+    lines = _check(container).splitlines()
+    assert "  status       : File received; still being processed" in lines, lines
+    assert not any(line.startswith("  other folders") for line in lines), lines
+    assert f"{FEED}/" not in container.prefixes, container.prefixes
 
 
 def test_the_whole_report_is_laid_out_exactly() -> None:

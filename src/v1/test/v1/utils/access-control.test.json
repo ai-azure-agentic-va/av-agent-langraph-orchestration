@@ -100,7 +100,8 @@
             "run_sql",
             "find_failed_runs",
             "explain_run",
-            "list_workspaces"
+            "list_workspaces",
+            "switch_workspace"
           ]
         }
       }

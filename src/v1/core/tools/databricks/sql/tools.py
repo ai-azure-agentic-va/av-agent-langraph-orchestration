@@ -1,7 +1,9 @@
 """The SQL tools: find tables, describe one, run a read-only query.
 
-Every tool runs as the app (its managed identity) and tags each statement with the caller
-(``query_tags``), so Databricks shows who asked. Each tool wraps a plain function (`search`,
+Every tool runs as the signed-in user, or the app in app mode (see
+``v1.core.tools.databricks.client``), on the workspace's SQL warehouse (each statement
+tagged as the agent's, ``query_tags``) or all-purpose cluster (``sql.cluster``); who asked
+is in the app's audit line. Each tool wraps a plain function (`search`,
 `describe`, `run_query`), so the logic is testable without a LangGraph runtime.
 """
 
@@ -31,34 +33,28 @@ from v1.core.tools.databricks.sql.selection import (
     SelectionInvalid,
     run_scope,
 )
+from v1.core.tools.databricks.sql.cluster import ClusterStatementClient
 from v1.core.tools.databricks.sql.statements import (
+    SqlClient,
     StatementClient,
     StatementResult,
     query_tags,
 )
-from v1.core.tools.databricks.client import (
-    DatabricksAccessError,
-    access_error_payload,
-    app_workspace_client,
-    audit_log,
-    client_error_payload,
-    run_caller,
-)
+from v1.core.tools.databricks.client import Databricks, DatabricksUnavailable
 
-# ``app_workspace_client``, ``run_caller`` and ``run_workspace`` are looked up on this module
-# at call time so tests can replace them.
+# ``run_workspace`` is looked up on this module at call time so tests can replace it.
 
 logger = logging.getLogger(__name__)
 
-# (WorkspaceClient, the workspace's SQL warehouse id, query_tags or None) -> StatementClient
-StatementClientFactory = Callable[[Any, str, Mapping[str, str] | None], StatementClient]
+# (WorkspaceClient, the run's workspace, query_tags or None) -> a client on its SQL compute
+StatementClientFactory = Callable[[Any, Workspace, Mapping[str, str] | None], SqlClient]
 StatusCallback = Callable[[str], None]
 
 RUN_SQL = "run_sql"
 
 SEARCHING = "Searching tables…"
 DESCRIBING = "Reading table schema…"
-WAITING = "Waiting for the SQL warehouse to start…"
+WAITING = "Waiting for Databricks compute to start…"
 RUNNING = "Running query…"
 
 MAX_KEYWORDS = 8
@@ -92,13 +88,16 @@ METRIC_VIEW_HINT = (
 
 ERROR_MESSAGES = {
     "permission_or_not_found": (
-        "The table doesn't exist or this assistant doesn't have access to it. Tell the user "
-        "an admin can grant access; do not try other tables. Details: {detail}"
+        "The table doesn't exist or the Databricks access used here can't read it. Tell the "
+        "user a Databricks admin can grant access; do not try other tables. Details: {detail}"
     ),
     "permission_denied": (
-        "This assistant doesn't have access to Databricks here (the SQL warehouse or the "
-        "workspace). Tell the user to ask a workspace admin to grant the app access; do not "
-        "retry."
+        "The Databricks access used here can't use the SQL warehouse, the cluster or the "
+        "workspace. Tell the user to ask a Databricks admin for access; do not retry."
+    ),
+    "cluster_starting": (
+        "The Databricks cluster was stopped and is starting. Tell the user to try again in a "
+        "few minutes; do not retry now."
     ),
     "timeout": (
         "The query took too long and was cancelled. Suggest a narrower question (shorter date "
@@ -106,7 +105,6 @@ ERROR_MESSAGES = {
     ),
     "failed": "The query failed. Fix it and try again if you can. Details: {detail}",
 }
-
 _HAYSTACK = "lower(concat_ws(' ', table_catalog, table_schema, table_name, coalesce(comment, '')))"
 _TABLES_SQL = """\
 SELECT table_catalog, table_schema, table_name, table_type, comment
@@ -176,7 +174,7 @@ def _tables_query(words: list[str], scope: DataScope, limit: int) -> tuple[str, 
 
 
 async def query_tables(
-    client: StatementClient,
+    client: SqlClient,
     words: list[str],
     *,
     scope: DataScope,
@@ -193,7 +191,7 @@ async def query_tables(
 
 
 async def search(
-    client: StatementClient,
+    client: SqlClient,
     keywords: str,
     *,
     scope: DataScope,
@@ -215,7 +213,7 @@ async def search(
 
 
 async def describe(
-    client: StatementClient,
+    client: SqlClient,
     full_name: str,
     *,
     scope: DataScope,
@@ -267,7 +265,7 @@ async def describe(
 
 
 async def run_query(
-    client: StatementClient,
+    client: SqlClient,
     query: str,
     *,
     scope: DataScope,
@@ -302,17 +300,25 @@ def _rows_payload(sql: str, result: StatementResult, max_rows: int) -> dict:
 
 
 def default_statement_client_factory(settings: Settings) -> StatementClientFactory:
-    """StatementClients for a WorkspaceClient on the given warehouse (the run workspace's),
-    with the global timeouts and the caller's ``query_tags``."""
+    """Clients for a WorkspaceClient on the run workspace's SQL compute (its all-purpose
+    cluster when it names one, else its warehouse), with that workspace's SQL timeout and
+    poll interval. Only a warehouse takes the caller's ``query_tags``."""
 
     def make(
-        workspace_client: Any, warehouse_id: str, query_tags: Mapping[str, str] | None = None
-    ) -> StatementClient:
+        workspace_client: Any, workspace: Workspace, query_tags: Mapping[str, str] | None = None
+    ) -> SqlClient:
+        if workspace.sql_cluster_id:
+            return ClusterStatementClient(
+                workspace_client,
+                workspace.sql_cluster_id,
+                timeout_s=workspace.limits.sql_timeout_seconds,
+                poll_interval_s=workspace.limits.sql_poll_interval_seconds,
+            )
         return StatementClient(
             workspace_client,
-            warehouse_id,
-            timeout_s=settings.databricks_sql_timeout_seconds,
-            poll_interval_s=settings.databricks_sql_poll_interval_seconds,
+            workspace.sql_warehouse_id,
+            timeout_s=workspace.limits.sql_timeout_seconds,
+            poll_interval_s=workspace.limits.sql_poll_interval_seconds,
             query_tags=query_tags,
         )
 
@@ -322,18 +328,18 @@ def default_statement_client_factory(settings: Settings) -> StatementClientFacto
 def build_sql_tools(
     settings: Settings, client_factory: StatementClientFactory | None = None
 ) -> list[BaseTool]:
-    """``[search_tables, describe_table, run_sql]``, each running as the app
-    with the caller in its ``query_tags``. Every answer given once the chat's workspace is
-    known names it (``workspace``: its label)."""
+    """``[search_tables, describe_table, run_sql]``, each running as the caller, with the
+    caller in its ``query_tags``. Every answer given once the chat's workspace is known
+    names it (``workspace``: its label)."""
 
     factory = client_factory or default_statement_client_factory(settings)
 
     async def resolved(
         tool_name: str, detail: str
-    ) -> tuple[str, DataScope, StatementClient] | str:
-        """This run's workspace label, scope (the selection narrows the workspace's) and a
-        client acting as the app, tagged with the caller; or the payload the tool returns
-        instead (labelled once the workspace is known). Reads the selection once, so an
+    ) -> tuple[Workspace, DataScope, SqlClient] | str:
+        """This run's workspace, scope (the selection narrows the workspace's) and a
+        client acting as the caller, tagged with the caller; or the payload the tool
+        returns instead (labelled once the workspace is known). Reads the selection once, so an
         ignored one is logged once per call. Writes the call's audit line (``detail`` is what
         was asked)."""
         try:
@@ -344,65 +350,56 @@ def build_sql_tools(
         run = await resolved_in(workspace, legacy_fallback, tool_name, detail)
         if isinstance(run, str):
             return with_workspace(run, workspace.label)
-        return (workspace.label, *run)
+        return (workspace, *run)
 
     async def resolved_in(
         workspace: Workspace,
         legacy_fallback: bool,
         tool_name: str,
         detail: str,
-    ) -> tuple[DataScope, StatementClient] | str:
+    ) -> tuple[DataScope, SqlClient] | str:
         """``resolved`` once the workspace is known: its result without the label."""
         try:
             _, scope = run_scope(workspace, legacy_fallback)
         except SelectionInvalid as exc:
             return _rejected(SELECTION_REJECTED.format(exc))
         try:
-            caller = run_caller()
-        except DatabricksAccessError:
-            logger.warning("databricks_caller_unknown tool=%s", tool_name)
-            return access_error_payload()
-        try:
-            workspace_client = await app_workspace_client(workspace.host)
-        except Exception as exc:  # noqa: BLE001 - the credential, or the SDK's config resolution
-            # Class only: the message can carry the host URL, request or credential detail.
-            logger.warning(
-                "databricks_client_unavailable tool=%s error=%s", tool_name, type(exc).__name__
-            )
-            return client_error_payload()
-        audit_log(caller, workspace=workspace.alias, action=tool_name, detail=detail)
+            db = await Databricks.connect(workspace, tool=tool_name)
+        except DatabricksUnavailable as exc:
+            return exc.payload
+        db.audit(tool_name, detail)
         tags = query_tags(workspace.alias)
-        return scope, factory(workspace_client, workspace.sql_warehouse_id, tags)
+        return scope, factory(db.client, workspace, tags)
 
     @tool("search_tables", description=SEARCH_DESCRIPTION)
     async def search_tables(keywords: str, limit: int = 20) -> str:
         if isinstance(run := await resolved("search_tables", keywords), str):
             return run
-        label, scope, client = run
+        workspace, scope, client = run
         content = await search(client, keywords, scope=scope, limit=limit, on_status=emit_status)
-        return with_workspace(content, label)
+        return with_workspace(content, workspace.label)
 
     @tool("describe_table", description=DESCRIBE_DESCRIPTION)
     async def describe_table(full_name: str) -> str:
         if isinstance(run := await resolved("describe_table", full_name), str):
             return run
-        label, scope, client = run
+        workspace, scope, client = run
         content = await describe(client, full_name, scope=scope, on_status=emit_status)
-        return with_workspace(content, label)
+        return with_workspace(content, workspace.label)
 
     @tool(RUN_SQL, description=RUN_SQL_DESCRIPTION)
     async def run_sql(query: str) -> str:
         if isinstance(run := await resolved(RUN_SQL, query), str):
             return run
-        label, scope, client = run
+        workspace, scope, client = run
         content = await run_query(
             client,
             query,
             scope=scope,
-            max_rows_to_model=settings.databricks_sql_max_rows_to_model,
+            max_rows_to_model=workspace.limits.sql_max_rows_to_model,
             on_status=emit_status,
         )
-        return with_workspace(content, label)
+        return with_workspace(content, workspace.label)
 
     return [search_tables, describe_table, run_sql]
 

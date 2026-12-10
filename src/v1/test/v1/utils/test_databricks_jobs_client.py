@@ -22,7 +22,7 @@ from databricks.sdk.service.jobs import BaseJob, BaseRun, Job, JobSettings, Run,
 from databricks_jobs_fakes import FakeJobsClient, StubWorkspace, raises
 from databricks_test_support import run_tests
 
-from v1.core.tools.databricks.jobs.client import JobsApiError, JobsClient
+from v1.core.tools.databricks.client import JobsApiError, JobsClient
 
 ABSENT_ERRORS = [
     NotFound("gone"),
@@ -69,7 +69,7 @@ def test_other_errors_raise_jobs_api_error() -> None:
         lambda: client.list_runs(12, limit=3),
         lambda: client.find_jobs("x", limit=3),
         lambda: client.list_workflow_runs(0, 1, limit=3),
-        lambda: client.list_runs_started_between(0, 1, limit=3),
+        lambda: client.list_submit_runs(0, 1, limit=3),
     ]
     for call in calls:
         assert "slow down" in str(raises(JobsApiError, lambda call=call: asyncio.run(call())))
@@ -131,13 +131,14 @@ def test_list_workflow_runs_filters_type_and_window() -> None:
     }
 
 
-def test_list_runs_started_between_lists_every_run_type_in_the_window() -> None:
-    # A run Data Factory submits is no saved job's, so no run_type filter.
+def test_list_submit_runs_asks_for_one_time_runs_in_the_window() -> None:
+    # A run Data Factory submits is a SUBMIT_RUN, which an unfiltered listing left out.
     stub = StubWorkspace()
     stub.jobs.results["list_runs"] = endless_runs
-    runs = asyncio.run(_client(stub).list_runs_started_between(1000, 2000, limit=3))
+    runs = asyncio.run(_client(stub).list_submit_runs(1000, 2000, limit=3))
     assert len(runs) == 3
     assert stub.jobs.last_kwargs == {
+        "run_type": RunType.SUBMIT_RUN,
         "start_time_from": 1000,
         "start_time_to": 2000,
         "completed_only": True,
@@ -148,11 +149,11 @@ def test_list_runs_started_between_lists_every_run_type_in_the_window() -> None:
 def test_fake_started_runs_in_window_and_limit() -> None:
     fake = FakeJobsClient()
     fake.started_runs = [BaseRun(run_id=i, start_time=t) for i, t in enumerate([5, 10, 20])]
-    assert [r.run_id for r in asyncio.run(fake.list_runs_started_between(5, 10, limit=5))] == [
+    assert [r.run_id for r in asyncio.run(fake.list_submit_runs(5, 10, limit=5))] == [
         0,
         1,
     ]
-    assert fake.calls[-1] == ("list_runs_started_between", (5, 10, 5))
+    assert fake.calls[-1] == ("list_submit_runs", (5, 10, 5))
 
 
 def test_fake_workflow_runs_in_window_and_limit() -> None:

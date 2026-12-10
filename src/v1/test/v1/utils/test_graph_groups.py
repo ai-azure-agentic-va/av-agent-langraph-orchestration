@@ -13,7 +13,12 @@ import base64
 import json
 import os
 import threading
+import time
 import urllib.error
+from contextlib import ExitStack
+from unittest.mock import patch
+
+from databricks_test_support import OBO_ENV, patched_env
 
 import v1.utils.graph_groups as gg
 
@@ -313,6 +318,86 @@ def test_app_only_path_used_when_obo_not_configured() -> None:
     finally:
         restore()
         obo_env()
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+
+def _obo(env: dict | None = None, urlopen=None):
+    """The full OBO env (plus ``env``), and ``urlopen`` replaced when given."""
+
+    stack = ExitStack()
+    stack.enter_context(patched_env({**OBO_ENV, **(env or {})}))
+    if urlopen is not None:
+        stack.enter_context(patch.object(gg.urllib.request, "urlopen", urlopen))
+    return stack
+
+
+def test_acquire_obo_token_passes_scope_and_computes_expiry() -> None:
+    seen: dict[str, object] = {}
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["body"] = dict(
+            pair.split("=", 1) for pair in request.data.decode("ascii").split("&")
+        )
+        return _FakeResponse({"access_token": "dbx-token", "expires_in": 3600})
+
+    with _obo(urlopen=fake_urlopen):
+        before = time.time()
+        result = gg.acquire_obo_token("user.assertion", "resource-id/.default", 5)
+    assert result.token == "dbx-token"
+    assert before + 3600 <= result.expires_at <= time.time() + 3600
+    assert "/tenant-1/oauth2/v2.0/token" in str(seen["url"])
+    body = seen["body"]
+    assert body["scope"] == "resource-id%2F.default"
+    assert body["assertion"] == "user.assertion"
+    assert body["requested_token_use"] == "on_behalf_of"
+
+
+def test_acquire_obo_token_unknown_lifetime_is_already_expired() -> None:
+    with _obo(urlopen=lambda request, timeout: _FakeResponse({"access_token": "t"})):
+        assert gg.acquire_obo_token("a", "s", 5).expires_at <= time.time()
+
+
+def test_acquire_obo_token_requires_credentials() -> None:
+    with _obo({"ENTRA_CLIENT_SECRET": None}):
+        assert gg.obo_credentials_missing() == ["ENTRA_CLIENT_SECRET"]
+        try:
+            gg.acquire_obo_token("a", "s", 5)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected RuntimeError without a client secret")
+
+
+def test_obo_credentials_ignore_the_graph_feature_flag() -> None:
+    with _obo({"AGENT_AUTH_GROUPS_OBO": "false"}):
+        assert gg.obo_credentials_missing() == []
+        assert gg.obo_configured() is False
+
+
+def test_graph_obo_uses_graph_scope() -> None:
+    seen: dict[str, str] = {}
+
+    def fake_urlopen(request, timeout):
+        seen["body"] = request.data.decode("ascii")
+        return _FakeResponse({"access_token": "graph-token", "expires_in": 60})
+
+    with _obo({"ENTRA_GRAPH_OBO_SCOPE": None}, fake_urlopen):
+        assert gg._acquire_obo_graph_token("a", 5) == "graph-token"
+    assert "scope=https%3A%2F%2Fgraph.microsoft.com%2F.default" in seen["body"]
 
 
 def _main() -> int:

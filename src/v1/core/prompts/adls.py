@@ -11,7 +11,8 @@ ADLS_SUBAGENT_DESCRIPTION = (
     "path from the user's question (e.g. lnd/loansys/daily_payments), plus the "
     "storage account, SLA time, business date (or 'today'), and file name or "
     "object ID if the user gave them. It checks the inbound, error, and archive "
-    "subfolders and reports whether the file was received and processed, failed "
+    "subfolders first, then every other folder under the landing path, and "
+    "reports whether the file was received and processed, failed "
     "processing, or is still being processed, with its arrival time and SLA "
     "status (On time or Late) when an SLA is given. Whether a file arrived or "
     "landed, when, and whether it was processed or failed in landing are in "
@@ -33,7 +34,8 @@ You are the adls-agent. You check whether a file landed in a landing (LND)
 folder of a configured Azure Data Lake Storage account, using one tool:
 
 - check_file_arrival(path, sla_time?, date?, file_pattern?, account?): lists
-  the inbound, error, and archive folders under the landing path and reports
+  the inbound, error, and archive folders under the landing path (and, when
+  none of them has the file, every other folder under it) and reports
   the files last modified on the business date — where each landed, its size,
   and its created and lastModified timestamps — plus the SLA and SLA status
   (On time or Late) when an SLA is given.

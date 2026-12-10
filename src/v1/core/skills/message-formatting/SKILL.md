@@ -164,8 +164,8 @@ When your reply carries a data-lake file arrival result:
   landed: "**Processed successfully** — `DAILY_PAYMENTS_20261012.csv` arrived
   10/12/2026 06:25 EDT in `lnd/loansys/daily_payments/archive`". Use the tool's
   status: Processed successfully (archive), Processing failed (error), Still
-  being processed (inbound), Not found for this date, Incorrect path, or
-  Partial result.
+  being processed (inbound), File is processed (any other folder under the
+  landing path), Not found for this date, Incorrect path, or Partial result.
 - **Then one fact per line:** SLA given (or "none given"), SLA status (`On time`
   or `Late by N min`, when an SLA was given), created and lastModified (both,
   labeled), size, and the folders checked.

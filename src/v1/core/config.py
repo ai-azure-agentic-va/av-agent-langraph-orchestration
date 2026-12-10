@@ -1,8 +1,20 @@
 
 from __future__ import annotations
+import json
+import os
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Annotated, Any, Literal
-from pydantic import Field, AliasChoices, BeforeValidator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from v1.utils.helper import _split_csv
 StringList = Annotated[list[str], BeforeValidator(_split_csv), NoDecode]
@@ -18,11 +30,173 @@ def _provider(value: Any) -> Any:
 # "azure_openai" or "anthropic"; anything else fails startup.
 LlmProvider = Annotated[Literal["azure_openai", "anthropic"], BeforeValidator(_provider)]
 
+
+_DEV_AUTH_MODES = frozenset({"dev", "mock", "local"})
+
+
+def dev_auth() -> bool:
+    """Whether requests are authenticated in dev mode (``AGENT_AUTH_MODE`` dev/mock/local):
+    there is no signed-in user's token to exchange."""
+
+    return os.getenv("AGENT_AUTH_MODE", "jwt").strip().lower() in _DEV_AUTH_MODES
+
+
+# --- The Databricks config (DATABRICKS_CONFIG) --------------------------------------------
+# One JSON document in one env var. Limits apply by precedence: code default, the
+# top-level sql/jobs, then the workspace's.
+
+_BLOCKS = ("sql", "jobs")
+
+
+class DatabricksConfigError(ValueError):
+    """DATABRICKS_CONFIG is not JSON or does not fit the model."""
+
+
+@dataclass(frozen=True)
+class Limits:
+    """The SQL and Jobs limits for one workspace, after precedence."""
+
+    sql_timeout_seconds: float = 50.0
+    sql_poll_interval_seconds: float = 1.0
+    sql_max_rows_to_model: int = 50
+    jobs_timeout_seconds: float = 30.0
+
+
+class SqlBlock(BaseModel):
+    """A ``sql`` block: every field optional; an unset one falls through to the next level."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    timeout_seconds: float | None = Field(default=None, gt=0)
+    poll_interval_seconds: float | None = Field(default=None, gt=0)
+    max_rows_to_model: int | None = Field(default=None, ge=1)
+
+
+class JobsBlock(BaseModel):
+    """A ``jobs`` block: every field optional; an unset one falls through to the next level."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    timeout_seconds: float | None = Field(default=None, gt=0)
+
+
+def _limit_values(sql: SqlBlock, jobs: JobsBlock) -> dict[str, Any]:
+    """The ``Limits`` fields the two blocks set."""
+
+    values = {
+        "sql_timeout_seconds": sql.timeout_seconds,
+        "sql_poll_interval_seconds": sql.poll_interval_seconds,
+        "sql_max_rows_to_model": sql.max_rows_to_model,
+        "jobs_timeout_seconds": jobs.timeout_seconds,
+    }
+    return {name: value for name, value in values.items() if value is not None}
+
+
+def _describe(exc: ValidationError) -> str:
+    """Each error as ``location: message``, the location dotted (``workspaces.dev.sql``)."""
+
+    parts = []
+    for error in exc.errors():
+        location = ".".join(str(part) for part in error["loc"])
+        # A validator's own ValueError reads better without pydantic's "Value error, ".
+        message = str(error["ctx"]["error"]) if error["type"] == "value_error" else error["msg"]
+        parts.append(f"{location}: {message}" if location else message)
+    return "; ".join(parts)
+
+
+class DatabricksConfig(BaseModel):
+    """The whole document. ``auth_mode`` and ``scope`` are global; ``workspaces`` keeps
+    its given order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # "obo" (default): calls run as the signed-in user, via an on-behalf-of token exchange;
+    # "app": calls run as the app's managed identity. Anything else fails startup.
+    auth_mode: Annotated[
+        Literal["obo", "app"],
+        # Only strings are normalised (blank -> "obo"); anything else reaches the Literal.
+        BeforeValidator(lambda v: (v.strip().lower() or "obo") if isinstance(v, str) else v),
+    ] = "obo"
+    scope: Annotated[str, BeforeValidator(lambda v: v.strip() if isinstance(v, str) else v)] = ""
+    sql: SqlBlock = Field(default_factory=SqlBlock)
+    jobs: JobsBlock = Field(default_factory=JobsBlock)
+    workspaces: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_workspaces(self) -> DatabricksConfig:
+        """Each workspace's ``sql``/``jobs`` fit the block models; a workspace needs a scope."""
+
+        block_models = {"sql": SqlBlock, "jobs": JobsBlock}
+        for alias, entry in self.workspaces.items():
+            for block, model in block_models.items():
+                if block not in entry:
+                    continue
+                try:
+                    model.model_validate(entry[block])
+                except ValidationError as exc:
+                    inner = _describe(exc)
+                    raise ValueError(
+                        f"workspaces.{alias}.{block}" + (f".{inner}" if inner else "")
+                    ) from None
+        if self.workspaces and not self.scope:
+            raise ValueError("scope is required (non-blank) when any workspace is configured")
+        return self
+
+    def _blocks(self, alias: str) -> tuple[SqlBlock, JobsBlock]:
+        entry = self.workspaces[alias]
+        return SqlBlock.model_validate(entry.get("sql") or {}), JobsBlock.model_validate(
+            entry.get("jobs") or {}
+        )
+
+    def limits_for(self, alias: str) -> Limits:
+        """The limits for ``alias``: code default, then the top level, then the workspace."""
+
+        return Limits(
+            **{**_limit_values(self.sql, self.jobs), **_limit_values(*self._blocks(alias))}
+        )
+
+    def entry_fields(self, alias: str) -> dict[str, Any]:
+        """The workspace entry without its ``sql``/``jobs`` blocks (a copy)."""
+
+        return {key: value for key, value in self.workspaces[alias].items() if key not in _BLOCKS}
+
+    @property
+    def limits(self) -> Limits:
+        """The top-level limits: code default, then the top-level ``sql``/``jobs`` blocks."""
+
+        return Limits(**_limit_values(self.sql, self.jobs))
+
+    @property
+    def longest_timeout_seconds(self) -> float:
+        """The longest SQL or Jobs timeout any workspace can get."""
+
+        limits = [self.limits, *(self.limits_for(alias) for alias in self.workspaces)]
+        return max(max(item.sql_timeout_seconds, item.jobs_timeout_seconds) for item in limits)
+
+
+def parse_databricks_config(raw: str | None) -> DatabricksConfig | None:
+    """``raw`` (the DATABRICKS_CONFIG value) validated; unset or blank is None. Any
+    problem raises ``DatabricksConfigError`` prefixed with the var name."""
+
+    if raw is None or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise DatabricksConfigError(f"DATABRICKS_CONFIG: not valid JSON: {exc}") from None
+    try:
+        return DatabricksConfig.model_validate(data)
+    except ValidationError as exc:
+        raise DatabricksConfigError(f"DATABRICKS_CONFIG: {_describe(exc)}") from None
+
+
 class Settings(BaseSettings):
     """Runtime configuration for the demo backend."""
     postgress_url: str = Field(default="postgresql://postgres:postgres@localhost:5432/deepagent?sslmode=disable", alias="POSTGRESS_DATABASE_URL")
     persistence_backend: str = Field(default="memory", alias="PERSISTENCE_BACKEND")
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # hide_input_in_errors: a startup ValidationError names the field, not a repr of
+    # every setting (secrets included).
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
     agent_max_steps: int = Field(default=50, alias="AGENT_MAX_STEPS")
 
     access_control_config_path: str | None = Field(
@@ -124,43 +298,18 @@ class Settings(BaseSettings):
         alias="ADLS_IGNORED_FILE_PATTERNS",
         description="Comma-separated file-name patterns the adls-agent never lists, e.g. '*.sig'.",
     )
-    # Databricks (databricks-agent). Every call authenticates as the app (shared Azure
-    # credential); the caller is recorded in query tags and the app log.
-    databricks_workspace_mapping: dict[str, dict[str, Any]] = Field(
-        default_factory=dict,
-        alias="DATABRICKS_WORKSPACE_MAPPING",
+    # Databricks (databricks-agent): auth mode, token scope, SQL/Jobs limits and
+    # workspaces all come from one JSON value (see the Databricks config section above).
+    databricks_config_json: str | None = Field(
+        default=None,
+        alias="DATABRICKS_CONFIG",
         description=(
-            'Alias -> Databricks workspace, in menu order, e.g. {"claims-prod": {"label": '
-            '"Invoices", "host": "https://adb-1.2.azuredatabricks.net", "sql_warehouse_id": '
-            '"abc123", "data_allowlist": "claims.core", "jobs_enabled": true}}. Only host and '
-            "sql_warehouse_id are required; each entry is checked by "
-            "v1.core.tools.databricks.workspace_mapping.validate_entry and a bad one is "
-            "skipped. The first is the default. Like ADF factories, every workspace is available to anyone the "
-            "access-control file lets use the databricks-agent. Empty (default) leaves the "
-            "Databricks subagent out even where the access-control file turns it on."
+            "This environment's Databricks config as one JSON object: auth_mode (obo|app), scope, "
+            "sql/jobs limits and workspaces. Unset or blank leaves the databricks-agent out; "
+            "a value that is not valid JSON or does not fit the model fails startup."
         ),
     )
-    databricks_sql_timeout_seconds: float = Field(
-        default=50,
-        alias="DATABRICKS_SQL_TIMEOUT_SECONDS",
-        description="SQL statement timeout; the statement is cancelled after this.",
-    )
-    databricks_sql_poll_interval_seconds: float = Field(
-        default=1,
-        alias="DATABRICKS_SQL_POLL_INTERVAL_SECONDS",
-        description="How often a running SQL statement is polled.",
-    )
-    databricks_sql_max_rows_to_model: int = Field(
-        default=50,
-        ge=1,
-        alias="DATABRICKS_SQL_MAX_ROWS_TO_MODEL",
-        description="Rows of a query result returned to the model.",
-    )
-    databricks_jobs_timeout_seconds: float = Field(
-        default=30,
-        alias="DATABRICKS_JOBS_TIMEOUT_SECONDS",
-        description="Databricks Jobs API timeout.",
-    )
+    _databricks_config: DatabricksConfig | None = PrivateAttr(default=None)
     #Openai Config
     # Reasoning effort for gpt-5.x deployments. "none" turns the model into a
     # plain (non-reasoning) chat model — no hidden reasoning tokens — AND is what
@@ -561,11 +710,71 @@ class Settings(BaseSettings):
 
         return bool(self.adls_account_mapping)
 
+    @model_validator(mode="after")
+    def _parse_databricks_config(self) -> Settings:
+        """Parses DATABRICKS_CONFIG; a ``DatabricksConfigError`` fails ``Settings()``."""
+
+        self._databricks_config = parse_databricks_config(self.databricks_config_json)
+        return self
+
+    @property
+    def databricks_config(self) -> DatabricksConfig | None:
+        """The parsed DATABRICKS_CONFIG, or None when it is unset or blank."""
+
+        return self._databricks_config
+
+    @property
+    def databricks_auth_mode(self) -> str:
+        """'obo' (default): calls run as the signed-in user (on-behalf-of); 'app': as the app's
+        managed identity."""
+
+        return self._databricks_config.auth_mode if self._databricks_config else "obo"
+
+    @property
+    def databricks_scope(self) -> str:
+        """Entra scope of Databricks tokens; the config requires it with a workspace."""
+
+        return self._databricks_config.scope if self._databricks_config else ""
+
+    @property
+    def databricks_longest_timeout_seconds(self) -> float:
+        """The longest SQL or Jobs timeout any workspace can get (code defaults with no
+        config)."""
+
+        return (self._databricks_config or DatabricksConfig()).longest_timeout_seconds
+
+    @property
+    def _databricks_workspace_set(self) -> bool:
+        return bool(self._databricks_config and self._databricks_config.workspaces)
+
+    @property
+    def databricks_obo_mode(self) -> bool:
+        """Whether Databricks calls run as the signed-in user with a kept token: a
+        workspace in the config, JWT auth (dev auth uses ``az login``) and OBO mode."""
+
+        return (
+            self._databricks_workspace_set
+            and not dev_auth()
+            and self.databricks_auth_mode == "obo"
+        )
+
+    @property
+    def databricks_auth_missing(self) -> list[str]:
+        """What OBO mode still needs: the OBO credentials. Empty otherwise (the config
+        itself requires the scope)."""
+
+        if not self.databricks_obo_mode:
+            return []
+        from v1.utils.graph_groups import obo_credentials_missing
+
+        return obo_credentials_missing()
+
     @property
     def databricks_configured(self) -> bool:
-        """Whether DATABRICKS_WORKSPACE_MAPPING maps a workspace for the databricks-agent."""
+        """Whether the databricks-agent can run: DATABRICKS_CONFIG has a workspace, and
+        (JWT auth) nothing in :attr:`databricks_auth_missing` is missing."""
 
-        return bool(self.databricks_workspace_mapping)
+        return self._databricks_workspace_set and not self.databricks_auth_missing
 
     @property
     def anthropic_enabled(self) -> bool:

@@ -1,4 +1,5 @@
-"""Turns what the user pasted (a run ID, a run link, a job ID) into numeric IDs. Pure: no I/O.
+"""Turns what the user pasted (a run ID, a run link, a job ID or job link) into numeric IDs.
+Pure: no I/O.
 
 Links are accepted only from this workspace's host, so a pasted URL can't point the app at
 another workspace. The job ID inside a run link is ignored: the job always comes from get-run.
@@ -11,6 +12,8 @@ _DIGITS = re.compile(r"[0-9]+")
 _RUN_PATH = re.compile(r"/jobs/([0-9]+)/runs/([0-9]+)/?")
 # Older UI links put the run in the fragment: https://<host>/?o=<org>#job/<job>/run/<run>.
 _RUN_FRAGMENT = re.compile(r"job/([0-9]+)/run/([0-9]+)")
+# A job's page: https://<host>/jobs/<job>.
+_JOB_PATH = re.compile(r"/jobs/([0-9]+)/?")
 
 # Databricks IDs are positive signed 64-bit integers.
 _MAX_ID = 2**63
@@ -49,10 +52,31 @@ def link_host(text: str) -> str | None:
     return parts.hostname
 
 
-def parse_job_id(text: str) -> int | None:
-    """The job ID if text is all digits; None means treat it as a job name."""
+def _job_link(text: str) -> tuple[str, str] | None:
+    """(hostname, job ID digits) of an https job page link on any host, else None."""
+    try:
+        parts = urlsplit(text.strip())
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.hostname:
+        return None
+    match = _JOB_PATH.fullmatch(parts.path)
+    return (parts.hostname, match.group(1)) if match else None
+
+
+def is_job_link(text: str) -> bool:
+    """Whether text is a job page link (on any host), not a run."""
+    return _job_link(text) is not None
+
+
+def parse_job_id(text: str, workspace_host: str | None = None) -> int | None:
+    """The job ID from all digits or a job link on this workspace; None means treat it as a
+    job name (callers refuse a link that gives None)."""
     text = text.strip()
-    return _to_id(text) if _DIGITS.fullmatch(text) else None
+    if _DIGITS.fullmatch(text):
+        return _to_id(text)
+    link = _job_link(text)
+    return _to_id(link[1]) if link and same_host(link[0], workspace_host) else None
 
 
 def parse_run_ref(text: str, workspace_host: str | None) -> int | None:
